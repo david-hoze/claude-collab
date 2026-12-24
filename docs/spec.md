@@ -23,6 +23,7 @@ No rigid locks on files, no mutexes — the only hard serialization is the physi
 ├── registry.json            # Agent registry with file claims
 ├── resources.json           # Defined resources (test, build, install, ...)
 ├── reservations.json        # Active resource reservations
+├── board.json               # The message board
 ├── <agent-hash>/
 │   └── output.log           # Optional tee'd output
 └── ...
@@ -40,6 +41,8 @@ claude-collab commit <AGENT> -m <message>
 claude-collab reserve <AGENT> <resource> [--ttl SECONDS] [--timeout SECONDS] [--renew]
 claude-collab release <AGENT> <resource>
 claude-collab reservations
+claude-collab post <AGENT> <message>
+claude-collab board [--last N] [--json]
 claude-collab list
 claude-collab cleanup <AGENT>
 claude-collab tee <AGENT>
@@ -49,7 +52,7 @@ claude-collab tee <AGENT>
 
 Commands run from any folder of the repository. Paths may be absolute or relative to the current folder; they're stored relative to the repository's root.
 
-All commands print JSON to stdout and diagnostics/warnings to stderr.
+All commands but `install` and `board` print JSON to stdout and diagnostics/warnings to stderr.
 
 ---
 
@@ -95,9 +98,10 @@ Running it again changes nothing that is up to date.
 
 Run by Claude Code, which gives the event as JSON on stdin. The agent is the first 8 characters of the event's `session_id`. Uses `CLAUDE_PROJECT_DIR` to find the repository.
 
-- `session-start`: registers the session and tells it its name and the other agents.
+- `session-start`: registers the session and tells it its name, the other agents and the news on the board (a new agent gets the last 10 posts).
+- `prompt` (UserPromptSubmit): tells the session what's new on the board.
 - `pre-edit`: claims `file_path` (or `notebook_path`). If another agent has it, exits with code 2, which stops the edit and shows the reason to the agent. Files that git ignores, or that belong to another repository or a submodule, are skipped.
-- `post-bash`: if the command contained `git commit`, releases this agent's claims on files that are now clean.
+- `post-tool` (PostToolUse and PostToolUseFailure; `post-bash` in 0.2): if the command contained `git commit`, releases this agent's claims on files that are now clean. Then tells the session what's new on the board. In a subagent (`agent_id` in the event) nothing is told, so the news stays for the session itself.
 - `session-end`: does `cleanup` for this session only.
 
 ### `files claim <hash> <path> [<path>...] [--shared]`
@@ -259,6 +263,25 @@ Lists all defined resources and their reservation status. Expired ones are shown
 }
 ```
 
+### `post <AGENT> <message>`
+
+Puts a message for all agents on the board.
+
+### `board [--last N] [--json]`
+
+Shows the latest posts for everybody (default 20), as text or as JSON.
+
+What is on it, besides the messages:
+
+| Kind | From |
+|------|------|
+| `commit`, `pull`, `merge`, `checkout`, `reset`, `rebase`, ... | New entries in the log of the folder's HEAD (`.git/logs/HEAD`), with the files that differ. The steps of a rebase are one post |
+| `push` | New "update by push" entries in the logs of the remotes' branches (`.git/logs/refs/remotes`), so also pushes from another worktree |
+| `join`, `leave` | An agent registered or removed |
+| `release` | A resource was released: only for agents whose `reserve` failed on it |
+
+The logs are looked at in every hook but `pre-edit` and `session-end`, and after `commit`. An event is put under the agent's name if it's the commit `commit` made, or if the command the hook ran after contains `git` and the verb of the event; otherwise under "someone". What was in the logs when the board was made isn't posted. An agent is shown at most 15 posts at once, each cut at 500 characters.
+
 ### `list`
 
 Lists all registered agents with their full info (start time, status, claimed files).
@@ -313,6 +336,21 @@ Uncaught exceptions print `{"ok": false, "error": "..."}` and exit with code 1.
   "build": { "default_ttl": 1800, "description": "Build / compile" }
 }
 ```
+
+### Board (`board.json`)
+```json
+{
+  "next": 8,
+  "posts": [
+    { "id": 7, "time": "2025-01-15T10:00:00Z", "from": "abc12345", "name": "agent-abc12345",
+      "kind": "message", "text": "changing the login", "commit": null, "to": null }
+  ],
+  "seen": { "abc12345": 7 },
+  "marks": { "HEAD": "<old commit> <new commit> <seconds>", "origin/main": "..." },
+  "waiting": { "build": ["def67890"] }
+}
+```
+The last 200 posts are kept. `seen`: the last post each agent was shown. `marks`: the last entry of each git log that was looked at. `to`: the agents a post is for, or null for all.
 
 ### Reservations (`reservations.json`)
 ```json
