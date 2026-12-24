@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0.0 — 2026-12-24
+
+A message board: every agent hears what the others should know, once, after its next command or edit and with the user's next message. Run `claude-collab install` again in each project to update its hooks and `.gitignore`.
+
+**New**
+
+- `claude-collab post me "..."` posts a message for all agents, and `claude-collab board` shows the latest posts.
+- What happens in git is posted by itself, with the files it changed: commits, pulls, merges, switched branches, resets and rebases in the project's folder, and pushes. It's read from git's own logs, so it doesn't matter who did it or how. The agent is named when it committed through the tool, or when its command names the git command; otherwise it's "someone".
+- An agent that joins sees the last posts. The others see who joins and leaves.
+- An agent that found a resource taken is told when it's released.
+
 ## 0.2.0.0 — 2026-12-24
 
 Two agents in one repository now really are kept apart. Run `claude-collab install` again in each project to update its hooks.

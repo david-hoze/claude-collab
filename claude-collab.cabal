@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               claude-collab
-version:            0.2.0.0
+version:            0.3.0.0
 synopsis:           Cross-platform multi-agent coordination tool for Claude Code
 description:        Enables multiple Claude Code instances to coordinate while
                     working in the same repository. Provides file claims, resource
@@ -21,6 +21,7 @@ executable claude-collab
   other-modules:    ClaudeCollab.Types
                   , ClaudeCollab.Lock
                   , ClaudeCollab.Registry
+                  , ClaudeCollab.Board
                   , ClaudeCollab.Git
                   , ClaudeCollab.Commands
                   , ClaudeCollab.Hook
@@ -53,6 +54,7 @@ test-suite claude-collab-test
   main-is:          Spec.hs
   hs-source-dirs:   test, app
   other-modules:    ClaudeCollab.Types
+                  , ClaudeCollab.Board
                   , ClaudeCollab.Git
                   , ClaudeCollab.Lock
                   , ClaudeCollab.Paths

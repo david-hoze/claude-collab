@@ -9,6 +9,7 @@ When multiple Claude Code agents work on the same codebase simultaneously, they 
 - **File claims** — agents declare which files they're editing, with conflict detection
 - **Resource reservations** — exclusive access to shared resources like the test suite or build
 - **Safe git commits** — only commits an agent's own claimed files, with two-phase commit for shared files
+- **A message board** — every agent hears what the others post, and what happened in git: commits, pulls, pushes, switched branches
 - **Automatic hooks** — agents register, claim files, and clean up automatically via Claude Code hooks
 
 ## Quick start
@@ -44,12 +45,15 @@ This installs Claude Code hooks and configuration into your repo. From here, ope
 
 **Commit** is the exit gate: it stages and commits only the agent's own claimed files. For co-claimed files, it's a two-phase operation — the first agent to commit *stages* their changes, and the last agent triggers the actual `git commit` with everyone's changes and a combined message.
 
+**The message board** (`.claude/agents/board.json`, not in git) keeps the last 200 posts. Agents post to it, and the hooks add what happened in git since the last look, read from git's own logs (`.git/logs`). Git doesn't record who ran it, so an event is put under an agent's name only if it committed through the tool or its command names the git command; otherwise it's "someone". The board can't wake an idle agent.
+
 **Resource reservations** provide exclusive access to shared resources (test suite, build system). An agent reserves a resource, does its work, and releases it. If busy, the tool polls until the resource is free or times out.
 
-**Hooks** automate the workflow. The `install` command sets up four Claude Code hooks, which run the program itself (`claude-collab hook ...`):
+**Hooks** automate the workflow. The `install` command sets up these Claude Code hooks, which run the program itself (`claude-collab hook ...`):
 - **SessionStart**: registers the session as an agent
 - **PreToolUse** (Edit/Write): claims the file, or stops the edit if another agent has it
-- **PostToolUse** (Bash): after a plain `git commit`, releases the agent's committed files
+- **PostToolUse** (Bash, Edit/Write; and PostToolUseFailure): after a plain `git commit`, releases the agent's committed files; shows the agent what's new on the board
+- **UserPromptSubmit**: shows what's new on the board
 - **SessionEnd**: unregisters that session
 
 ## Commands
@@ -65,6 +69,8 @@ This installs Claude Code hooks and configuration into your repo. From here, ope
 | `reserve <AGENT> <resource> [--ttl N] [--timeout N] [--renew]` | Reserve a shared resource |
 | `release <AGENT> <resource>` | Release a reserved resource |
 | `reservations` | Show resource status |
+| `post <AGENT> <message>` | Post a message for all agents on the board |
+| `board [--last N] [--json]` | Show the latest posts |
 | `list` | List all agents |
 | `cleanup <AGENT>` | Unregister and clean up |
 | `tee <AGENT>` | Pipe stdin to stdout + log file |

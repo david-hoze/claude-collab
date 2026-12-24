@@ -32,6 +32,8 @@ data Command
   | List
   | Cleanup Text
   | Tee Text
+  | PostCmd Text [Text]
+  | BoardCmd Int Bool
   | Install
   | Hook HookEvent
   deriving (Show)
@@ -46,6 +48,8 @@ commandParser = hsubparser
   <> command "reservations" (info reservationsParser (progDesc "Show resource reservations"))
   <> command "list" (info listParser (progDesc "List all agents"))
   <> command "cleanup" (info cleanupParser (progDesc "Clean up an agent"))
+  <> command "post" (info postParser (progDesc "Post a message for all agents on the board"))
+  <> command "board" (info boardParser (progDesc "Show the latest on the message board"))
   <> command "tee" (info teeParser (progDesc "Tee stdin to stdout and log"))
   <> command "install" (info installParser (progDesc "Install hooks and config into current repo"))
   <> command "hook" (info hookParser (progDesc "Run by Claude Code's hooks (set up by install)"))
@@ -122,6 +126,20 @@ teeParser :: Parser Command
 teeParser = Tee
   <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
 
+postParser :: Parser Command
+postParser = PostCmd
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
+  <*> some (argument (T.pack <$> str) (metavar "MESSAGE"))
+
+boardParser :: Parser Command
+boardParser = BoardCmd
+  <$> option auto
+      ( long "last"
+      <> value 20
+      <> metavar "N"
+      <> help "How many posts (default 20; the last 200 are kept)" )
+  <*> switch (long "json" <> help "As JSON")
+
 installParser :: Parser Command
 installParser = pure Install
 
@@ -129,7 +147,9 @@ hookParser :: Parser Command
 hookParser = Hook <$> hsubparser
   ( command "session-start" (info (pure SessionStart) (progDesc "Register the session"))
   <> command "pre-edit" (info (pure PreEdit) (progDesc "Claim the file about to be edited"))
-  <> command "post-bash" (info (pure PostBash) (progDesc "Release committed files after a git commit"))
+  <> command "prompt" (info (pure Prompt) (progDesc "Tell the session what's new on the board"))
+  <> command "post-tool" (info (pure PostTool) (progDesc "The same, and release committed files after a git commit"))
+  <> command "post-bash" (info (pure PostTool) (progDesc "The name of post-tool in version 0.2"))
   <> command "session-end" (info (pure SessionEnd) (progDesc "Unregister the session"))
   )
 
@@ -190,5 +210,7 @@ runCommand root cwd cmd = case cmd of
   List                        -> cmdList
   Cleanup ref                 -> resolveAgent ref >>= cmdCleanup
   Tee ref                     -> resolveAgent ref >>= cmdTee
+  PostCmd ref message         -> resolveAgent ref >>= \h -> cmdPost h (T.unwords message)
+  BoardCmd count asJson       -> cmdBoard count asJson
   Install                     -> cmdInstall
   Hook event                  -> runHook root cwd event

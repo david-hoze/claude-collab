@@ -23,6 +23,7 @@ import System.Environment (setEnv, unsetEnv)
 import System.IO (hFlush, stdout)
 import System.Process (readProcessWithExitCode)
 
+import ClaudeCollab.Board
 import ClaudeCollab.Types
 import ClaudeCollab.Git
 import ClaudeCollab.Paths
@@ -391,6 +392,10 @@ hook event session input = readProcessWithExitCode "claude-collab" ["hook", even
     [ ("session_id" :: T.Text, A.toJSON session)
     , ("tool_input", A.toJSON (Map.fromList input)) ]
 
+-- | What a session is told after it ran a command.
+newsFor :: T.Text -> String -> IO String
+newsFor session command = (\(_, out, _) -> out) <$> hook "post-tool" session [("command", command)]
+
 git' :: [String] -> IO String
 git' args = do
   (_, out, _) <- readProcessWithExitCode "git" args ""
@@ -607,5 +612,129 @@ endToEndTests = do
                 && all (`isInfixOf` settings) ["\"model\"", "\"mine\"", "hook pre-edit", "hook session-end"]
                 && not ("pre-edit-claim.sh" `isInfixOf` settings))
           (show (code, out, settings))
+
+    , e2e "install completes the .gitignore and the hooks of version 0.2" $ do
+        _ <- collab ["install"]
+        writeFile ".gitignore" ".claude/agents/registry.json\nmine"
+        writeFile ".claude/settings.json" "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"claude-collab hook post-bash\"}]}]}}"
+        _ <- collab ["install"]
+        ignored <- lines <$> readFile ".gitignore"
+        settings <- readFile ".claude/settings.json"
+        assert (all (`elem` ignored) ["mine", ".claude/agents/board.json"]
+                && length (filter (== ".claude/agents/registry.json") ignored) == 1
+                && all (`isInfixOf` settings) ["hook post-tool", "hook prompt", "PostToolUseFailure"]
+                && not ("post-bash" `isInfixOf` settings))
+          (show (ignored, settings))
+
+    , runTest "git's log lines are read, and only the new ones are news" $ do
+        let line t = "aaa bbb Some Name <x@y.z> " <> t <> " +0200\tcommit: a: b"
+            entries = [ e | Just e <- map parseLogLine ["junk", line "3", line "2", line "1"] ]
+            times mark = map leTime (entriesSince mark entries)
+        assert (entries !! 0 == LogEntry "aaa" "bbb" 3 "commit: a: b"
+                && times Nothing == [1, 2, 3]
+                && times (Just (entryKey (entries !! 1))) == [3]
+                && times (Just "gone gone 1") == [2, 3])
+          (show entries)
+
+    , e2e "a post reaches every other agent once" $ do
+        (code, _, _) <- collab ["post", "A", "I'm", "changing caf\233"]
+        own <- newsFor sessionA "ls"
+        b1 <- newsFor sessionB "ls"
+        b2 <- newsFor sessionB "ls"
+        (_, listed, _) <- collab ["board"]
+        assert (code == ExitSuccess && not ("changing" `isInfixOf` own)
+                && "A: I'm changing caf\233" `isInfixOf` b1 && "PostToolUse" `isInfixOf` b1
+                && null b2 && "A: I'm changing" `isInfixOf` listed)
+          (show (code, own, b1, b2, listed))
+
+    , e2e "a prompt brings the news too, and a subagent doesn't take them" $ do
+        _ <- newsFor sessionB "ls"
+        _ <- collab ["post", "A", "hello"]
+        (_, sub, _) <- readProcessWithExitCode "claude-collab" ["hook", "post-tool"]
+          "{\"session_id\":\"bbbbbbbb-2222\",\"agent_id\":\"x\",\"tool_input\":{\"command\":\"ls\"}}"
+        (_, out, _) <- hook "prompt" sessionB []
+        assert (null sub && "A: hello" `isInfixOf` out && "UserPromptSubmit" `isInfixOf` out) (show (sub, out))
+
+    , e2e "a commit through the tool is on the board, with its files" $ do
+        appendFile "a.txt" "x\n"
+        _ <- collab ["files", "claim", "A", "a.txt"]
+        _ <- collab ["commit", "A", "-m", "change a"]
+        own <- newsFor sessionA "claude-collab commit me"
+        b <- newsFor sessionB "ls"
+        assert ("] A committed " `isInfixOf` b && "change a" `isInfixOf` b && "Files: a.txt" `isInfixOf` b
+                && not ("change a" `isInfixOf` own)) (show (own, b))
+
+    , e2e "git's own commands are seen, by whom if the command says so" $ do
+        appendFile "a.txt" "x\n"
+        _ <- git' ["commit", "-qam", "plain one"]
+        _ <- newsFor sessionA "git commit -qam 'plain one'"
+        appendFile "a.txt" "y\n"
+        _ <- git' ["commit", "-qam", "from outside"]
+        b <- newsFor sessionB "ls"
+        assert ("] A committed " `isInfixOf` b && "plain one" `isInfixOf` b
+                && "] someone committed " `isInfixOf` b) (show b)
+
+    , e2e "a push and a pull are seen" $ do
+        branch <- takeWhile (/= '\n') <$> git' ["symbolic-ref", "--short", "HEAD"]
+        let remote = here ++ "-remote.git"
+            other = here ++ "-clone"
+            inOther args = git' (["-C", other, "-c", "user.name=O", "-c", "user.email=o@o.o"] ++ args)
+            clean = forM_ [remote, other] $ \d -> try (removeDirectoryRecursive d) :: IO (Either SomeException ())
+        clean
+        _ <- git' ["init", "--quiet", "--bare", remote]
+        _ <- git' ["remote", "add", "origin", remote]
+        _ <- git' ["push", "--quiet", "-u", "origin", branch]
+        _ <- newsFor sessionA "git push -u origin"
+        b <- newsFor sessionB "ls"
+        _ <- git' ["clone", "--quiet", "-b", branch, remote, other]
+        writeFile (other </> "theirs.txt") "x"
+        _ <- inOther ["add", "-A"]
+        _ <- inOther ["commit", "--quiet", "-m", "theirs"]
+        _ <- inOther ["push", "--quiet", "origin", branch]
+        _ <- git' ["pull", "--quiet", "--ff-only"]
+        _ <- newsFor sessionB "cd x && git pull --ff-only"
+        a <- newsFor sessionA "ls"
+        _ <- git' ["remote", "remove", "origin"]
+        clean
+        assert (("] A pushed to origin/" ++ branch) `isInfixOf` b
+                && "] B pulled" `isInfixOf` a && "theirs.txt" `isInfixOf` a && not ("pushed" `isInfixOf` a))
+          (show (b, a))
+
+    , e2e "a switched branch and a hard reset are seen" $ do
+        _ <- newsFor sessionB "ls"
+        branch <- takeWhile (/= '\n') <$> git' ["symbolic-ref", "--short", "HEAD"]
+        _ <- git' ["checkout", "--quiet", "-B", "side"]
+        _ <- git' ["checkout", "--quiet", branch]
+        _ <- git' ["reset", "--hard", "--quiet"]
+        _ <- newsFor sessionA "git checkout -B side; git checkout -; git reset --hard"
+        b <- newsFor sessionB "ls"
+        assert (("] A changed what this folder is on, moving from " ++ branch ++ " to side") `isInfixOf` b
+                && "] A ran git reset" `isInfixOf` b) (show b)
+
+    , e2e "a new session catches up, and the others hear who comes and goes" $ do
+        _ <- collab ["post", "A", "earlier message"]
+        (_, start, _) <- hook "session-start" "dddddddd-4444" []
+        _ <- hook "session-end" "dddddddd-4444" []
+        b <- newsFor sessionB "ls"
+        assert ("A: earlier message" `isInfixOf` start
+                && all (`isInfixOf` b) ["agent-dddddddd joined", "agent-dddddddd left"]) (show (start, b))
+
+    , e2e "only who wanted a resource hears it's free" $ do
+        _ <- hook "session-start" "dddddddd-4444" []
+        _ <- collab ["reserve", "A", "build"]
+        _ <- collab ["reserve", "B", "build", "--timeout", "0"]
+        _ <- collab ["release", "A", "build"]
+        b <- newsFor sessionB "ls"
+        d <- newsFor "dddddddd-4444" "ls"
+        assert ("A released build" `isInfixOf` b && not ("released" `isInfixOf` d)) (show (b, d))
+
+    , e2e "posts made at the same moment are all kept" $ do
+        done <- forM [1 .. 20 :: Int] $ \i -> do
+          v <- newEmptyMVar
+          _ <- forkIO (collab ["post", "A", "number " ++ show i] >>= putMVar v)
+          return v
+        mapM_ takeMVar done
+        posts <- filter ((== "message") . postKind) . boardPosts <$> readBoard
+        assert (length posts == 20 && length (Map.fromList [ (postId p, ()) | p <- posts ]) == 20) (show (length posts))
     ]
   return (length results, length (filter id results))

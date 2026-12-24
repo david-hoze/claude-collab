@@ -38,7 +38,7 @@ cmdInstall = do
       BL.writeFile resourcesPath (encodePretty defaultResources <> "\n")
       putStrLn $ "  [+] " ++ resourcesPath ++ " (edit to match your project)"
 
-  appendMissing ".gitignore" "registry.json" ignoreLines
+  ignoreFiles
   appendMissing "CLAUDE.md" "CLAUDE_COLLAB" collabSection
 
   putStrLn ""
@@ -81,7 +81,9 @@ addHooks settings = KM.insert "hooks" (Object (foldl add old hookEntries)) setti
     hookEntries =
       [ ("SessionStart", "", "session-start")
       , ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", "pre-edit")
-      , ("PostToolUse", "Bash", "post-bash")
+      , ("PostToolUse", "Bash|Edit|Write|MultiEdit|NotebookEdit", "post-tool")
+      , ("PostToolUseFailure", "Bash", "post-tool")
+      , ("UserPromptSubmit", "", "prompt")
       , ("SessionEnd", "", "session-end")
       ]
 
@@ -118,11 +120,28 @@ appendMissing path marker newLines = do
       BS.writeFile path (old <> gap <> BS8.unlines newLines)
       putStrLn $ "  [+] " ++ path
 
+-- | Keep our changing files out of git. An older version's lines are completed.
+ignoreFiles :: IO ()
+ignoreFiles = do
+  exists <- doesFileExist ".gitignore"
+  old <- if exists then BS.readFile ".gitignore" else pure BS.empty
+  let missing = filter (not . (`BS.isInfixOf` old)) ignoreLines
+      begin | BS.null old || "\n" `BS.isSuffixOf` old = ""
+            | otherwise                               = "\n"
+      gap | length missing == length ignoreLines, not (BS.null old) = "\n"
+          | otherwise                                               = ""
+  if null missing
+    then putStrLn "  [=] .gitignore already set up"
+    else do
+      BS.writeFile ".gitignore" (old <> begin <> gap <> BS8.unlines missing)
+      putStrLn "  [+] .gitignore"
+
 ignoreLines :: [BS.ByteString]
 ignoreLines =
   [ "# claude-collab: who is working on what right now"
   , ".claude/agents/registry.json"
   , ".claude/agents/reservations.json"
+  , ".claude/agents/board.json"
   , ".claude/agents/*.tmp"
   , ".claude/agents/*/output.log"
   ]

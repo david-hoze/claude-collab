@@ -10,6 +10,7 @@ module ClaudeCollab.Registry
   ) where
 
 import Control.Exception (SomeException, try)
+import Control.Monad (unless)
 import Data.Aeson (eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -22,6 +23,7 @@ import System.Directory (createDirectoryIfMissing, renameFile)
 import System.Environment (lookupEnv)
 import System.FilePath ((<.>))
 
+import ClaudeCollab.Board (postToBoard)
 import ClaudeCollab.Lock
 import ClaudeCollab.Types
 
@@ -56,13 +58,16 @@ modifyRegistry f = do
     return result
 
 -- | Register an agent. One that's already registered keeps its claims (a session
--- that is resumed or compacted starts again under the same ID) and its name.
+-- that is resumed or compacted starts again under the same ID) and its name. A
+-- new one is announced on the board.
 registerAgent :: Text -> Maybe Text -> IO ()
 registerAgent hash mbName = do
   now <- getCurrentTime
   let fresh = AgentInfo now "active" Map.empty mbName
       again old = old { agentName = maybe mbName Just (agentName old) }
-  modifyRegistry $ \reg -> return (Map.alter (Just . maybe fresh again) hash reg, ())
+  known <- modifyRegistry $ \reg ->
+    return (Map.alter (Just . maybe fresh again) hash reg, Map.member hash reg)
+  unless known $ postToBoard (hash, fromMaybe hash mbName) "join" "joined"
 
 -- | An agent's name, or its hash if it has none.
 agentLabel :: Text -> Registry -> Text

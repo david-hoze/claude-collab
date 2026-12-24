@@ -10,6 +10,8 @@ module ClaudeCollab.Commands
   , cmdList
   , cmdCleanup
   , cmdTee
+  , cmdPost
+  , cmdBoard
   -- For the hooks
   , ClaimResult(..)
   , claimFiles
@@ -18,8 +20,10 @@ module ClaudeCollab.Commands
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, try)
+import Control.Monad (when)
 import Data.Aeson (Value, eitherDecodeStrict', encode, object, (.=))
 import Data.List (nub)
+import Data.Maybe (fromMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -27,6 +31,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Text.Encoding (encodeUtf8)
 import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Numeric (showHex)
@@ -37,6 +42,7 @@ import System.FilePath ((<.>))
 import System.IO (hFlush, hPutStrLn, stderr, stdin, stdout)
 import qualified Data.ByteString.Char8 as BS8
 
+import ClaudeCollab.Board
 import ClaudeCollab.Git
 import ClaudeCollab.Lock
 import ClaudeCollab.Paths
@@ -297,6 +303,7 @@ commitFiles hash commitMsg mine dirty reg = do
       exitWithCode exitGitFailed
     Right shortHash -> do
       releaseClaims reg files (Map.keys reg)
+      postCommit (hash, agentLabel hash reg) shortHash
       printJSON $ encode $ object
         [ "ok"        .= True
         , "commit"    .= shortHash
@@ -333,10 +340,16 @@ cmdList = do
 -- | Unregister an agent: its claims, its reservations and its folder.
 removeAgent :: Text -> IO ()
 removeAgent hash = do
-  modifyRegistry $ \reg -> return (Map.delete hash reg, ())
-  withMkdirLock reserveLockDir 5.0 $ do
+  mbName <- modifyRegistry $ \reg ->
+    return (Map.delete hash reg, agentLabel hash reg <$ Map.lookup hash reg)
+  freed <- withMkdirLock reserveLockDir 5.0 $ do
     reservations <- readReservations
-    writeReservations (Map.filter (\r -> resHolder r /= hash) reservations)
+    let (theirs, others) = Map.partition ((== hash) . resHolder) reservations
+    writeReservations others
+    return (Map.keys theirs)
+  forgetReader hash
+  mapM_ (tellWaiting (hash, fromMaybe hash mbName)) freed
+  mapM_ (\name -> postToBoard (hash, name) "leave" "left") mbName
   _ <- try (removeDirectoryRecursive (agentDir hash)) :: IO (Either SomeException ())
   return ()
 
@@ -403,9 +416,10 @@ reserveLoop hash resource ttl timeoutSec renew = go (timeoutSec * 2)  -- 500ms i
     go remaining = do
       result <- tryReserve hash resource ttl renew
       case result of
-        Right () -> return ()
+        Right () -> stopWaiting hash resource
         -- Expired, but maybe still in use: don't take it, and don't wait for it
         Left (Stale holder) -> do
+          waitFor hash resource
           printError $ "BLOCKED: " ++ T.unpack resource ++ " is held by "
             ++ T.unpack holder ++ " (TTL expired). Message them to coordinate:"
             ++ " ask them to release it, or to run your task while they have it."
@@ -418,6 +432,7 @@ reserveLoop hash resource ttl timeoutSec renew = go (timeoutSec * 2)  -- 500ms i
           exitWithCode exitGeneral
         Left (Busy holder left)
           | remaining <= 0 -> do
+              waitFor hash resource
               printError $ "WARNING: Timed out waiting for " ++ T.unpack resource
                 ++ " (held by " ++ T.unpack holder
                 ++ ", " ++ show left ++ "s remaining)."
@@ -455,7 +470,7 @@ tryReserve hash resource ttl renew =
 -- | Release a shared resource
 cmdRelease :: Text -> Text -> IO ()
 cmdRelease hash resource = do
-  withMkdirLock reserveLockDir 5.0 $ do
+  released <- withMkdirLock reserveLockDir 5.0 $ do
     reservations <- readReservations
     case Map.lookup resource reservations of
       Nothing -> do
@@ -464,6 +479,7 @@ cmdRelease hash resource = do
           [ "ok"       .= True
           , "resource" .= resource
           ]
+        return False
       Just existing
         | resHolder existing == hash -> do
             writeReservations (Map.delete resource reservations)
@@ -471,11 +487,16 @@ cmdRelease hash resource = do
               [ "ok"       .= True
               , "resource" .= resource
               ]
+            return True
         | otherwise -> do
             printError $ "WARNING: " ++ T.unpack resource ++ " is held by "
               ++ T.unpack (resHolder existing) ++ ", not you."
             jsonError (resource <> " is held by " <> resHolder existing <> ", not you")
             exitWithCode exitGeneral
+
+  when released $ do
+    reg <- readRegistry
+    tellWaiting (hash, agentLabel hash reg) resource
 
 -- | Show all reservations
 cmdReservations :: IO ()
@@ -515,6 +536,30 @@ buildResEntry now reservations (name, def) =
             , "holder"      .= resHolder r
             , "remaining"   .= (remaining :: Int)
             ]
+
+-- | A message for all agents
+cmdPost :: Text -> Text -> IO ()
+cmdPost hash message
+  | T.null (T.strip message) = jsonError "The message is empty" >> exitWithCode exitGeneral
+  | otherwise = do
+      reg <- readRegistry
+      if Map.member hash reg
+        then do
+          postToBoard (hash, agentLabel hash reg) "message" (T.strip message)
+          printJSON $ encode $ object ["ok" .= True]
+        else do
+          jsonError ("Agent " <> hash <> " not found in registry")
+          exitWithCode exitGeneral
+
+-- | The latest posts, as text or as JSON
+cmdBoard :: Int -> Bool -> IO ()
+cmdBoard count asJson = do
+  board <- readBoard
+  let posts = filter ((== Nothing) . postTo) (boardPosts board)
+      latest = drop (length posts - count) posts
+  if asJson
+    then printJSON $ encode $ object ["ok" .= True, "posts" .= latest]
+    else renderPosts latest >>= mapM_ (BS8.putStrLn . encodeUtf8)
 
 -- | Tee stdin to stdout and output.log
 cmdTee :: Text -> IO ()

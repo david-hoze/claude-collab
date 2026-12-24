@@ -3,6 +3,8 @@ module ClaudeCollab.Git
   , gitAdd
   , gitCommit
   , gitIgnored
+  , gitLogPaths
+  , changedFiles
   , GitFileStatus(..)
   , parseGitStatus
   ) where
@@ -68,6 +70,25 @@ gitCommit msg files = do
   case result of
     Left err -> pure (Left err)
     Right _  -> fmap (T.strip . T.pack) <$> git ["rev-parse", "--short", "HEAD"]
+
+-- | Where git keeps the log of this folder's HEAD, and the logs of the remotes'
+-- branches (a folder).
+gitLogPaths :: IO (Maybe (FilePath, FilePath))
+gitLogPaths = do
+  result <- git ["rev-parse", "--git-path", "logs/HEAD", "--git-path", "logs/refs/remotes"]
+  pure $ case lines <$> result of
+    Right [headLog, remotes] -> Just (headLog, remotes)
+    _                        -> Nothing
+
+-- | The files that differ between two commits; before the first commit is 000...
+changedFiles :: Text -> Text -> IO [FilePath]
+changedFiles old new = either (const []) (filter (not . null) . splitNul) <$> git args
+  where
+    args | T.all (== '0') old = ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", T.unpack new]
+         | otherwise          = ["diff", "--name-only", "--no-renames", "-z", T.unpack old, T.unpack new, "--"]
+    splitNul s = case break (== '\0') s of
+      (a, [])     -> [a]
+      (a, _:more) -> a : splitNul more
 
 -- | Whether git ignores this file, or keeps it out of this repository (a file
 -- in a submodule).

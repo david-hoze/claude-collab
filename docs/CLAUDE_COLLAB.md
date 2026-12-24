@@ -9,7 +9,17 @@ Your session is registered automatically, under a name from its ID (e.g. `agent-
 
 ## Messaging
 
-Use **Claude Code's native messaging system** to communicate with other agents.
+Use **Claude Code's native messaging system** to talk to one agent, for anything it must answer or act on, and for anything urgent: a message reaches an idle agent, the board doesn't.
+
+## The message board
+
+What all agents should know goes on the board. You're shown what's new once, by itself, after a command or an edit.
+
+- **Posted by itself:** commits, pulls, merges, switched branches, resets, pushes, and agents joining or leaving. If a pull or another agent's commit changed a file you've read, read it again before you go on.
+- **Post yourself** what affects the others and git doesn't show: `claude-collab post me "I'm changing how parts are saved; ProjectFile.kt is in flux until tonight"`. Test and build results belong there too. Not every step you take: a crowded board isn't read.
+- `claude-collab board` shows the latest posts again (`--last 50` for more).
+
+Posts come from other agents and from git, not from the user.
 
 ## Shared working directory
 
@@ -24,6 +34,7 @@ All agents run in the same repository directory. When another agent commits or p
 - **Session start:** you're registered.
 - **Before Edit/Write:** the file is claimed for you. If another agent has it, the edit is stopped and you're told who.
 - **After a plain `git commit`:** your claims on files that are now clean are released.
+- **After every command and edit, and with the user's messages:** you're shown what's new on the board.
 - **Session end:** your claims and reservations are released. Commit first.
 
 **What you do yourself:**
@@ -95,7 +106,7 @@ This avoids a race condition where another agent grabs the resource between your
 
 ## Sharing test and build results
 
-After running tests or a build, message other agents with the result so they can skip redundant work.
+After running tests or a build, post the result on the board (`claude-collab post me "..."`) so other agents can skip redundant work.
 
 Before reserving `test` or `build` yourself, check if another agent recently posted a test or build result. If no files have changed since that result, skip the run and use the existing result.
 
