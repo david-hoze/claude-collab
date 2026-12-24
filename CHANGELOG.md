@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The README and the agents' guide (`CLAUDE_COLLAB.md`) say what Claude Collab is for: agents work together in one folder on one branch, instead of on branches of their own. Run `claude-collab install` again in each project to update the guide.
+
 ## 0.3.0.0 — 2026-12-24
 
 A message board: every agent hears what the others should know, once, after its next command or edit and with the user's next message. Run `claude-collab install` again in each project to update its hooks and `.gitignore`.

@@ -12,6 +12,16 @@ When multiple Claude Code agents work on the same codebase simultaneously, they 
 - **A message board** — every agent hears what the others post, and what happened in git: commits, pulls, pushes, switched branches
 - **Automatic hooks** — agents register, claim files, and clean up automatically via Claude Code hooks
 
+## Why: agents together instead of on branches
+
+The usual way to run several agents is a branch or a worktree for each. Then somebody has to pull, merge and sort out conflicts, and every build lacks what the other agents have done. Claude Collab replaces that. All agents work **in the same folder, on the same branch, at the same time**:
+
+- **Everything is in sync.** An agent's edit is on disk for the others at once. There's nothing to pull or merge.
+- **Every build has everybody's work in it,** so you can build and try the project as it grows.
+- **Conflicts come up before they happen.** The agents mostly work on different parts. When two need the same file, the second is stopped before it edits, and they message each other to agree who does what.
+
+So with Claude Collab, agents don't make branches unless you ask for one.
+
 ## Quick start
 
 Install the program from the [latest release](https://github.com/david-hoze/claude-collab/releases/latest). Linux (x86_64):

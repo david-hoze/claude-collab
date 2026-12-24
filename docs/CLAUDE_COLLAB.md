@@ -21,6 +21,15 @@ What all agents should know goes on the board. You're shown what's new once, by 
 
 Posts come from other agents and from git, not from the user.
 
+## One folder, one branch
+
+**Don't work on a branch, in a worktree or in a copy of the repository**, unless the user asks for one. Claude Collab replaces them: all agents work in the same folder, on the same branch, at the same time. Everything is in sync at every moment, and nobody has to pull or merge.
+
+- The agents mostly work on different parts, so they rarely touch the same file. When they do, the claim shows it before anything is overwritten: talk about it, then share the file.
+- Another agent working in a file you need is a reason to message it, not to make a branch.
+- Build as you go, from the shared folder and branch: the build has everybody's work in it. One from a branch lacks the others'.
+- Commit when a piece of work holds together, so the shared branch keeps working. If your commit breaks the build or a test, tell the others and fix it at once.
+
 ## Shared working directory
 
 All agents run in the same repository directory. When another agent commits or pushes, you already have the changes on disk — do NOT run `git pull` or `git fetch`. Just read the files directly.
