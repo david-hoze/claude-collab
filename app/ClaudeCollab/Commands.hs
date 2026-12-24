@@ -10,12 +10,16 @@ module ClaudeCollab.Commands
   , cmdList
   , cmdCleanup
   , cmdTee
+  -- For the hooks
+  , ClaimResult(..)
+  , claimFiles
+  , removeAgent
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, try)
 import Data.Aeson (Value, eitherDecodeStrict', encode, object, (.=))
-import Data.List (intercalate)
+import Data.List (nub, partition)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -24,16 +28,18 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, doesFileExist,
-                         removeDirectoryRecursive, removeFile, renameFile)
+                         removeDirectoryRecursive, renameFile)
 import System.Exit (ExitCode(..), exitWith)
-import System.Process (readProcessWithExitCode)
 import System.FilePath ((<.>))
 import System.IO (hFlush, hPutStrLn, stderr, stdin, stdout)
 import qualified Data.ByteString.Char8 as BS8
 
 import ClaudeCollab.Git
 import ClaudeCollab.Lock
+import ClaudeCollab.Paths
 import ClaudeCollab.Registry
 import ClaudeCollab.Types
 
@@ -51,20 +57,13 @@ printError = hPutStrLn stderr
 jsonError :: Text -> IO ()
 jsonError msg = printJSON $ encode $ object ["ok" .= False, "error" .= msg]
 
--- | Generate a random 8-character hex hash.
+-- | Generate an 8-character hex hash from the time, in microseconds.
 generateHash :: IO Text
 generateHash = do
-  (code, out, _) <- readProcessWithExitCode "openssl" ["rand", "-hex", "4"] ""
-  case code of
-    ExitSuccess -> pure $ T.strip (T.pack out)
-    _           -> do
-      now <- getCurrentTime
-      let s = show now
-          digits = filter (\c -> c >= '0' && c <= '9') s
-          hexChars = "0123456789abcdef"
-          toHex n = [hexChars !! (n `mod` 16)]
-          h = concatMap (\c -> toHex (fromEnum c)) (take 8 digits)
-      pure (T.pack (take 8 (h ++ "00000000")))
+  now <- getPOSIXTime
+  let micros = floor (now * 1000000) :: Integer
+      hex = showHex (micros `mod` (16 ^ (8 :: Int))) ""
+  pure (T.pack (replicate (8 - length hex) '0' ++ hex))
 
 -- | Initialize an agent
 cmdInit :: Maybe Text -> Maybe Text -> IO ()
@@ -87,15 +86,7 @@ cmdInit mbHash mbName = do
     then BL.writeFile reservationsPath (encode (Map.empty :: Reservations))
     else return ()
 
-  -- Add to registry
-  now <- getCurrentTime
-  let info = AgentInfo
-        { agentStarted = now
-        , agentStatus  = "active"
-        , agentClaimed = Map.empty
-        , agentName    = mbName
-        }
-  modifyRegistry $ \reg -> return (Map.insert hash info reg, ())
+  registerAgent hash mbName
 
   -- Print result
   printJSON $ encode $ object $
@@ -104,67 +95,44 @@ cmdInit mbHash mbName = do
     , "agent_dir" .= agentDir hash
     ] ++ maybe [] (\n -> ["name" .= n]) mbName
 
--- | Claim files
+-- | What came of a claim: rejected and shared files come with who has them.
+data ClaimResult = ClaimResult
+  { claimNew      :: [FilePath]
+  , claimShared   :: [(FilePath, Text)]
+  , claimRejected :: [(FilePath, Text)]
+  }
+
+-- | Claim files (paths relative to the repository's root) for a registered agent.
+claimFiles :: Text -> [FilePath] -> Bool -> IO ClaimResult
+claimFiles hash paths shared = modifyRegistry $ \reg ->
+  case Map.lookup hash reg of
+    Nothing -> ioError (userError ("Agent " ++ T.unpack hash ++ " not found in registry"))
+    Just info -> do
+      let others = Map.delete hash reg
+          wanted = [ p | p <- nub (map normalizeSlashes paths)
+                       , not (Map.member p (agentClaimed info)) ]
+          held = [ (p, agentLabel h reg) | p <- wanted, (h, _) <- take 1 (findClaimers p others) ]
+          free = filter (`notElem` map fst held) wanted
+          mine = free ++ (if shared then map fst held else [])
+          claims = foldr (\p -> Map.insert p (ClaimState False Nothing)) (agentClaimed info) mine
+          result = ClaimResult free (if shared then held else []) (if shared then [] else held)
+      return (Map.insert hash info { agentClaimed = claims } reg, result)
+
 cmdFilesClaim :: Text -> [FilePath] -> Bool -> IO ()
 cmdFilesClaim hash paths shared = do
-  reg <- readRegistry
-  now <- getCurrentTime
-
-  -- Ensure agent exists in registry
-  let myInfo = Map.findWithDefault
-        (AgentInfo now "active" Map.empty Nothing)
-        hash reg
-
-  let otherAgents = Map.delete hash reg
-
-  -- Process each path
-  let go [] claimed sharedFiles rejected regAcc myClaimsAcc =
-        return (claimed, sharedFiles, rejected, regAcc, myClaimsAcc)
-      go (p:ps) claimed sharedFiles rejected regAcc myClaimsAcc = do
-        let normalP = normalizeSlashes p
-        -- Check if already claimed by this agent
-        if Map.member normalP myClaimsAcc
-          then go ps claimed sharedFiles rejected regAcc myClaimsAcc
-          else do
-            -- Check if claimed by another agent
-            let claimers = findClaimers normalP otherAgents
-            case claimers of
-              [] -> do
-                -- Unclaimed, claim it
-                let newClaim = ClaimState False Nothing
-                go ps (normalP : claimed) sharedFiles rejected regAcc
-                   (Map.insert normalP newClaim myClaimsAcc)
-              ((otherHash, _):_)
-                | not shared -> do
-                    printError $ "WARNING: " ++ normalP ++ " is claimed by " ++ T.unpack otherHash
-                      ++ ". Coordinate in channel, then use --shared to co-claim."
-                    go ps claimed sharedFiles (normalP : rejected) regAcc myClaimsAcc
-                | otherwise -> do
-                    -- Co-claim
-                    let newClaim = ClaimState False Nothing
-                    printError $ "INFO: " ++ normalP ++ " is now co-claimed with " ++ T.unpack otherHash
-                      ++ ". Coordinate changes in channel."
-                    go ps claimed (normalP : sharedFiles) rejected regAcc
-                       (Map.insert normalP newClaim myClaimsAcc)
-      -- end go
-
-  (claimed, sharedFiles, rejected, _, myClaimsNew) <-
-    go paths [] [] [] reg (agentClaimed myInfo)
-
-  -- Update registry
-  let updatedInfo = myInfo { agentClaimed = myClaimsNew }
-  let updatedReg = Map.insert hash updatedInfo reg
-  writeRegistry updatedReg
-
-  -- Print result
-  let ok = null rejected
+  result <- claimFiles hash paths shared
+  mapM_ (\(p, h) -> printError $ "WARNING: " ++ p ++ " is claimed by " ++ T.unpack h
+          ++ ". Message them to coordinate, then use --shared to co-claim.")
+        (claimRejected result)
+  mapM_ (\(p, h) -> printError $ "INFO: " ++ p ++ " is now co-claimed with " ++ T.unpack h ++ ".")
+        (claimShared result)
+  let ok = null (claimRejected result)
   printJSON $ encode $ object
     [ "ok"       .= ok
-    , "claimed"  .= map T.pack claimed
-    , "shared"   .= map T.pack sharedFiles
-    , "rejected" .= map T.pack rejected
+    , "claimed"  .= claimNew result
+    , "shared"   .= map fst (claimShared result)
+    , "rejected" .= map fst (claimRejected result)
     ]
-
   if not ok then exitWithCode exitGeneral else return ()
 
 -- | Find which agents have claimed a file
@@ -175,10 +143,6 @@ findClaimers path agents =
   , (fp, cs) <- Map.toList (agentClaimed info)
   , normalizeSlashes fp == normalizeSlashes path
   ]
-
--- | Normalize path separators to forward slashes
-normalizeSlashes :: FilePath -> FilePath
-normalizeSlashes = map (\c -> if c == '\\' then '/' else c)
 
 -- | Unclaim files
 cmdFilesUnclaim :: Text -> [FilePath] -> IO ()
@@ -230,190 +194,121 @@ findOwner path reg =
     (h:_) -> h
     []    -> "unclaimed"
 
--- | Commit an agent's claimed files
+-- | Commit an agent's claimed files. Files shared with an agent that hasn't
+-- committed yet are staged instead, together with the rest of this commit.
 cmdCommit :: Text -> Text -> IO ()
 cmdCommit hash commitMsg = do
-  reg <- readRegistry
-  case Map.lookup hash reg of
-    Nothing -> do
-      jsonError ("Agent " <> hash <> " not found in registry")
-      exitWithCode exitGeneral
-    Just myInfo -> do
-      -- Partition claims into already-staged (pending) and not-yet-staged
-      let (stagedClaims, unstagedClaims) = Map.partition claimStaged (agentClaimed myInfo)
-      if Map.null unstagedClaims
+  createDirectoryIfMissing True agentsBaseDir
+  withMkdirLock gitLockDir 120.0 $ do
+    reg <- readRegistry
+    myInfo <- case Map.lookup hash reg of
+      Just info -> return info
+      Nothing -> do
+        jsonError ("Agent " <> hash <> " not found in registry")
+        exitWithCode exitGeneral
+    dirty <- orGitFailure =<< fmap (fmap (map (normalizeSlashes . gfsPath))) gitStatus
+
+    mapM_ (\p -> printError $ "WARNING: Unclaimed dirty file: " ++ p)
+      (filter (\p -> findOwner p reg == "unclaimed") dirty)
+
+    let (stagedClaims, newClaims) = Map.partition claimStaged (agentClaimed myInfo)
+        waitingOn fp = [ h | (h, cs) <- findClaimers fp (Map.delete hash reg), not (claimStaged cs) ]
+        isDirty = (`elem` dirty)
+        new = filter isDirty (Map.keys newClaims)
+        -- Staged earlier; ready once nobody is left to wait for
+        (ready, held) = partition (null . waitingOn) (filter isDirty (Map.keys stagedClaims))
+        blocked = Map.fromList [ (fp, hs) | fp <- new, let hs = waitingOn fp, not (null hs) ]
+
+    if null new && null ready
+      then if null held
         then do
-          -- Nothing new to commit
-          if not (Map.null stagedClaims)
-            then do
-              let pendingFiles = Map.keys stagedClaims
-              let waitingOn = findWaitingOn pendingFiles hash reg
-              printError $ "WARNING: All claimed files are already staged (waiting on "
-                ++ T.unpack (T.intercalate ", " (map fst waitingOn))
-                ++ " for " ++ show (map snd waitingOn) ++ "). No new files to commit."
-              exitWithCode exitGeneral
-            else
-              -- No claims at all — doCommit will report "no dirty files"
-              doCommit hash commitMsg myInfo reg
-        else doCommit hash commitMsg myInfo reg
-
-doCommit :: Text -> Text -> AgentInfo -> Registry -> IO ()
-doCommit hash commitMsg myInfo reg = do
-  -- Step 2: Get dirty files
-  gitResult <- gitStatus
-  case gitResult of
-    Left err -> do
-      jsonError err
-      exitWithCode exitGitFailed
-    Right gitFiles -> do
-      let dirtyPaths = map (normalizeSlashes . gfsPath) gitFiles
-      let myClaimed = [fp | (fp, cs) <- Map.toList (agentClaimed myInfo), not (claimStaged cs)]
-      let myDirtyFiles = filter (`elem` dirtyPaths) myClaimed
-
-      -- Step 3: Warn about unclaimed dirty files
-      let unclaimedDirty = filter (\p -> findOwner p reg == "unclaimed") dirtyPaths
-      mapM_ (\p -> printError $ "WARNING: Unclaimed dirty file: " ++ p) unclaimedDirty
-
-      if null myDirtyFiles
-        then do
+          -- Staged claims with nothing left to commit are done with
+          releaseClaims reg (Map.keys stagedClaims) [hash]
           printJSON $ encode $ object
-            [ "ok"       .= True
-            , "message"  .= ("No dirty claimed files to commit" :: Text)
+            [ "ok"      .= True
+            , "message" .= ("No dirty claimed files to commit" :: Text)
             ]
         else do
-          -- Step 4: Check co-claimed files
-          let otherAgents = Map.delete hash reg
-          let coClaimedInfo = findCoClaimedFiles myDirtyFiles hash otherAgents
-          let needsWaiting = any (not . allCoClaimersStaged) coClaimedInfo
-
-          if needsWaiting
-            then doStage hash commitMsg myDirtyFiles coClaimedInfo reg myInfo
-            else doFullCommit hash commitMsg myDirtyFiles coClaimedInfo reg myInfo
-
--- | Stage files and wait for co-claimers
-doStage :: Text -> Text -> [FilePath] -> [(FilePath, [(Text, ClaimState)])]
-        -> Registry -> AgentInfo -> IO ()
-doStage hash commitMsg dirtyFiles coClaimedInfo reg myInfo = do
-  -- git add all dirty claimed files
-  addResult <- gitAdd dirtyFiles
-  case addResult of
-    Left err -> do
-      jsonError err
-      exitWithCode exitGitFailed
-    Right () -> do
-      -- Mark all as staged in registry
-      let newClaimed = Map.mapWithKey
-            (\fp cs -> if fp `elem` dirtyFiles
-              then cs { claimStaged = True, claimCommitMsg = Just commitMsg }
-              else cs)
-            (agentClaimed myInfo)
-      let newInfo = myInfo { agentClaimed = newClaimed }
-      let newReg = Map.insert hash newInfo reg
-      writeRegistry newReg
-
-      -- Build waiting_on info
-      let waitingOn = Map.fromList
-            [ (T.pack fp, map fst others)
-            | (fp, others) <- coClaimedInfo
-            , not (allCoClaimersStaged (fp, others))
+          let waits = Map.fromList [ (fp, waitingOn fp) | fp <- held ]
+          printError "WARNING: All claimed files are already staged, waiting on another agent."
+          printJSON $ encode $ object
+            [ "ok"         .= False
+            , "error"      .= ("All claimed files are already staged" :: Text)
+            , "waiting_on" .= waits
             ]
+          exitWithCode exitGeneral
+      else if not (Map.null blocked)
+        then stageFiles hash commitMsg new blocked
+        else commitFiles hash commitMsg (new ++ ready) dirty reg
 
+orGitFailure :: Either Text a -> IO a
+orGitFailure (Right a) = return a
+orGitFailure (Left err) = do
+  jsonError err
+  exitWithCode exitGitFailed
+
+-- | Stage files and leave the commit to the agents they're shared with.
+stageFiles :: Text -> Text -> [FilePath] -> Map FilePath [Text] -> IO ()
+stageFiles hash commitMsg files blocked = do
+  orGitFailure =<< gitAdd files
+  let mark fp cs
+        | fp `elem` files = cs { claimStaged = True, claimCommitMsg = Just commitMsg }
+        | otherwise       = cs
+      update info = info { agentClaimed = Map.mapWithKey mark (agentClaimed info) }
+  modifyRegistry $ \r -> return (Map.adjust update hash r, ())
+  printJSON $ encode $ object
+    [ "ok"         .= True
+    , "staged"     .= files
+    , "waiting_on" .= blocked
+    ]
+
+-- | Do the git commit: this agent's files, and what the agents sharing them
+-- staged along with them.
+commitFiles :: Text -> Text -> [FilePath] -> [FilePath] -> Registry -> IO ()
+commitFiles hash commitMsg mine dirty reg = do
+  let others = Map.delete hash reg
+      partners = Map.filter (any (`Map.member` mineSet) . Map.keys . agentClaimed) others
+      mineSet = Map.fromList [ (fp, ()) | fp <- mine ]
+      settled fp = all (claimStaged . snd) (findClaimers fp reg)
+      theirs = [ fp | info <- Map.elems partners
+                    , (fp, cs) <- Map.toList (agentClaimed info)
+                    , claimStaged cs, fp `elem` dirty, settled fp ]
+      files = nub (mine ++ theirs)
+      messages = nub $
+        [ (h, m) | fp <- files, (h, cs) <- findClaimers fp reg
+                 , claimStaged cs, Just m <- [claimCommitMsg cs] ]
+        ++ [(hash, commitMsg)]
+  orGitFailure =<< gitAdd files
+  result <- gitCommit (T.unpack (combineMessages messages)) files
+  case result of
+    Left err -> do
+      jsonError ("git commit failed: " <> err)
+      exitWithCode exitGitFailed
+    Right shortHash -> do
+      releaseClaims reg files (Map.keys reg)
       printJSON $ encode $ object
-        [ "ok"         .= True
-        , "staged"     .= map T.pack dirtyFiles
-        , "waiting_on" .= waitingOn
+        [ "ok"        .= True
+        , "commit"    .= shortHash
+        , "committed" .= files
         ]
 
--- | Perform the actual git commit
-doFullCommit :: Text -> Text -> [FilePath] -> [(FilePath, [(Text, ClaimState)])]
-             -> Registry -> AgentInfo -> IO ()
-doFullCommit hash commitMsg dirtyFiles coClaimedInfo reg myInfo = do
-  -- Acquire git lock
-  withMkdirLock gitLockDir 30.0 $ do
-    -- Re-stage everything fresh
-    addResult <- gitAdd dirtyFiles
-    case addResult of
-      Left err -> do
-        jsonError err
-        exitWithCode exitGitFailed
-      Right () -> do
-        -- Build combined commit message
-        let combinedMsg = buildCombinedMsg hash commitMsg coClaimedInfo reg
-        commitResult <- gitCommit combinedMsg
-        case commitResult of
-          Left err -> do
-            jsonError ("git commit failed: " <> err)
-            exitWithCode exitGitFailed
-          Right shortHash -> do
-            -- Post-commit cleanup
-            let newReg = postCommitCleanup hash dirtyFiles coClaimedInfo reg myInfo
-            writeRegistry newReg
+-- | One agent's message stays as it is. Several are marked with who wrote them.
+combineMessages :: [(Text, Text)] -> Text
+combineMessages msgs
+  | length (nub (map fst msgs)) <= 1 = T.intercalate separator (map snd msgs)
+  | otherwise = T.intercalate separator [ "[" <> h <> "] " <> m | (h, m) <- msgs ]
+  where separator = if any (T.isInfixOf "\n" . snd) msgs then "\n\n" else " | "
 
-            printJSON $ encode $ object
-              [ "ok"        .= True
-              , "commit"    .= shortHash
-              , "committed" .= map T.pack dirtyFiles
-              ]
-
--- | Build the combined commit message for co-claimed files
-buildCombinedMsg :: Text -> Text -> [(FilePath, [(Text, ClaimState)])] -> Registry -> String
-buildCombinedMsg hash commitMsg coClaimedInfo _reg =
-  let -- Collect messages from co-claimers who have staged
-      otherMsgs = concatMap (\(_, others) ->
-        [ "[" ++ T.unpack h ++ "] " ++ maybe "" T.unpack (claimCommitMsg cs)
-        | (h, cs) <- others
-        , claimStaged cs
-        , h /= hash
-        ]) coClaimedInfo
-      myMsg = "[" ++ T.unpack hash ++ "] " ++ T.unpack commitMsg
-      allMsgs = nubStrings (otherMsgs ++ [myMsg])
-  in if null otherMsgs
-     then T.unpack commitMsg  -- Solo commit, use plain message
-     else intercalate " | " allMsgs
+-- | Drop these agents' claims on files, as far as they had them in the registry
+-- we decided on (a claim made since then stays).
+releaseClaims :: Registry -> [FilePath] -> [Text] -> IO ()
+releaseClaims before files hashes = modifyRegistry $ \reg -> return (Map.mapWithKey release reg, ())
   where
-    nubStrings [] = []
-    nubStrings (x:xs) = x : nubStrings (filter (/= x) xs)
-
--- | Clean up registry after a successful commit
-postCommitCleanup :: Text -> [FilePath] -> [(FilePath, [(Text, ClaimState)])]
-                  -> Registry -> AgentInfo -> Registry
-postCommitCleanup hash dirtyFiles coClaimedInfo reg myInfo =
-  let -- Remove committed files from this agent's claims
-      myNewClaimed = foldr Map.delete (agentClaimed myInfo) dirtyFiles
-      myNewInfo = myInfo { agentClaimed = myNewClaimed }
-      reg1 = Map.insert hash myNewInfo reg
-
-      -- For co-claimed files, unclaim for ALL co-claimers
-      reg2 = foldr (\(fp, others) r ->
-        foldr (\(otherHash, _) r' ->
-          Map.adjust (\ai -> ai { agentClaimed = Map.delete fp (agentClaimed ai) })
-            otherHash r'
-          ) r others
-        ) reg1 coClaimedInfo
-  in reg2
-
--- | Find co-claimed files and their co-claimers
-findCoClaimedFiles :: [FilePath] -> Text -> Map Text AgentInfo -> [(FilePath, [(Text, ClaimState)])]
-findCoClaimedFiles files _hash otherAgents =
-  [ (fp, claimers)
-  | fp <- files
-  , let claimers = findClaimers fp otherAgents
-  , not (null claimers)
-  ]
-
--- | Check if all co-claimers for a file have staged
-allCoClaimersStaged :: (FilePath, [(Text, ClaimState)]) -> Bool
-allCoClaimersStaged (_, claimers) = all (claimStaged . snd) claimers
-
--- | Find what other agents an agent is waiting on
-findWaitingOn :: [FilePath] -> Text -> Registry -> [(Text, FilePath)]
-findWaitingOn files hash reg =
-  let otherAgents = Map.delete hash reg
-  in [ (otherHash, fp)
-     | fp <- files
-     , (otherHash, cs) <- findClaimers fp otherAgents
-     , not (claimStaged cs)
-     ]
+    release h info
+      | h `elem` hashes, Just old <- Map.lookup h before =
+          let done = filter (`Map.member` agentClaimed old) files
+          in info { agentClaimed = foldr Map.delete (agentClaimed info) done }
+      | otherwise = info
 
 -- | List all agents
 cmdList :: IO ()
@@ -424,23 +319,19 @@ cmdList = do
     , "agents" .= reg
     ]
 
--- | Cleanup an agent
-cmdCleanup :: Text -> IO ()
-cmdCleanup hash = do
-  -- Unclaim all files
-  modifyRegistry $ \reg -> do
-    let reg' = Map.delete hash reg
-    return (reg', ())
-
-  -- Release all reservations held by this agent
+-- | Unregister an agent: its claims, its reservations and its folder.
+removeAgent :: Text -> IO ()
+removeAgent hash = do
+  modifyRegistry $ \reg -> return (Map.delete hash reg, ())
   withMkdirLock reserveLockDir 5.0 $ do
     reservations <- readReservations
-    let mine = Map.filter (\r -> resHolder r == hash) reservations
-    let reservations' = Map.difference reservations mine
-    writeReservations reservations'
-  -- Remove agent directory
+    writeReservations (Map.filter (\r -> resHolder r /= hash) reservations)
   _ <- try (removeDirectoryRecursive (agentDir hash)) :: IO (Either SomeException ())
+  return ()
 
+cmdCleanup :: Text -> IO ()
+cmdCleanup hash = do
+  removeAgent hash
   printJSON $ encode $ object
     [ "ok"   .= True
     , "hash" .= hash
@@ -470,13 +361,7 @@ writeReservations :: Reservations -> IO ()
 writeReservations res = do
   let tmpPath = reservationsPath <.> "tmp"
   BL.writeFile tmpPath (encode res)
-  renameFileCompat tmpPath reservationsPath
-
-renameFileCompat :: FilePath -> FilePath -> IO ()
-renameFileCompat src dst = do
-  -- On Windows, rename can fail if dst exists; remove first
-  _ <- try (removeFile dst) :: IO (Either SomeException ())
-  renameFile src dst
+  renameFile tmpPath reservationsPath
 
 isExpired :: UTCTime -> Reservation -> Bool
 isExpired now r =
@@ -497,80 +382,64 @@ cmdReserve hash resource mbTtl timeoutSec renew = do
       let ttl = maybe (resDefaultTtl resDef) id mbTtl
       reserveLoop hash resource ttl timeoutSec renew
 
+-- | Why a resource can't be had: who holds it, and for how many more seconds.
+data Busy = Busy Text Int | Stale Text
+
 reserveLoop :: Text -> Text -> Int -> Int -> Bool -> IO ()
 reserveLoop hash resource ttl timeoutSec renew = go (timeoutSec * 2)  -- 500ms intervals
   where
-    go 0 = do
-      -- Final attempt
-      result <- tryReserve hash resource ttl renew
-      case result of
-        Right () -> return ()
-        Left (holder, remaining) -> do
-          printError $ "WARNING: Timed out waiting for " ++ T.unpack resource
-            ++ " (held by " ++ T.unpack holder
-            ++ ", " ++ show remaining ++ "s remaining)."
-          jsonError ("Timed out waiting for " <> resource)
-          exitWithCode exitLockTimeout
+    go :: Int -> IO ()
     go remaining = do
       result <- tryReserve hash resource ttl renew
       case result of
         Right () -> return ()
-        Left _ -> do
-          threadDelay 500000  -- 500ms
-          go (remaining - 1)
+        -- Expired, but maybe still in use: don't take it, and don't wait for it
+        Left (Stale holder) -> do
+          printError $ "BLOCKED: " ++ T.unpack resource ++ " is held by "
+            ++ T.unpack holder ++ " (TTL expired). Message them to coordinate:"
+            ++ " ask them to release it, or to run your task while they have it."
+          printJSON $ encode $ object
+            [ "ok"       .= False
+            , "error"    .= ("stale_reservation" :: Text)
+            , "resource" .= resource
+            , "holder"   .= holder
+            ]
+          exitWithCode exitGeneral
+        Left (Busy holder left)
+          | remaining <= 0 -> do
+              printError $ "WARNING: Timed out waiting for " ++ T.unpack resource
+                ++ " (held by " ++ T.unpack holder
+                ++ ", " ++ show left ++ "s remaining)."
+              jsonError ("Timed out waiting for " <> resource)
+              exitWithCode exitLockTimeout
+          | otherwise -> do
+              threadDelay 500000  -- 500ms
+              go (remaining - 1)
 
-tryReserve :: Text -> Text -> Int -> Bool -> IO (Either (Text, Int) ())
-tryReserve hash resource ttl renew = do
+tryReserve :: Text -> Text -> Int -> Bool -> IO (Either Busy ())
+tryReserve hash resource ttl renew =
   withMkdirLock reserveLockDir 5.0 $ do
     now <- getCurrentTime
+    reg <- readRegistry
     reservations <- readReservations
-    -- Atomically release before re-reserving (avoids race with other agents)
-    let reservations' = if renew
-          then case Map.lookup resource reservations of
-            Just existing | resHolder existing == hash -> Map.delete resource reservations
-            _ -> reservations
-          else reservations
-    case Map.lookup resource reservations' of
-      Nothing -> do
-        -- Unreserved, take it
-        let r = Reservation hash now ttl Nothing
-        writeReservations (Map.insert resource r reservations')
-        printJSON $ encode $ object
-          [ "ok"       .= True
-          , "resource" .= resource
-          , "ttl"      .= ttl
-          ]
-        return (Right ())
+    let take' refreshed = do
+          writeReservations (Map.insert resource (Reservation hash now ttl Nothing) reservations)
+          printJSON $ encode $ object $
+            [ "ok"       .= True
+            , "resource" .= resource
+            , "ttl"      .= ttl
+            ] ++ [ "refreshed" .= True | refreshed ]
+          return (Right ())
+    case Map.lookup resource reservations of
+      Nothing -> take' False
       Just existing
-        | resHolder existing == hash -> do
-            -- Already ours, refresh TTL
-            let r = existing { resAcquired = now, resTtl = ttl }
-            writeReservations (Map.insert resource r reservations')
-            printJSON $ encode $ object
-              [ "ok"       .= True
-              , "resource" .= resource
-              , "ttl"      .= ttl
-              , "refreshed" .= True
-              ]
-            return (Right ())
-        | isExpired now existing -> do
-            -- Expired, but don't steal — tell the agent to message the holder
-            let holder = resHolder existing
-            printError $ "BLOCKED: " ++ T.unpack resource ++ " is held by "
-              ++ T.unpack holder ++ " (TTL expired). Message them to coordinate "
-              ++ "— ask them to release, or to run your task while they have the resource."
-            printJSON $ encode $ object
-              [ "ok"       .= False
-              , "error"    .= ("stale_reservation" :: Text)
-              , "resource" .= resource
-              , "holder"   .= holder
-              ]
-            return (Left (holder, 0))
+        | resHolder existing == hash -> take' (not renew)
+        -- Nobody left to ask
+        | isExpired now existing, not (Map.member (resHolder existing) reg) -> take' False
+        | isExpired now existing -> return (Left (Stale (agentLabel (resHolder existing) reg)))
         | otherwise -> do
-            -- Held by someone else, still valid
             let elapsed = realToFrac (diffUTCTime now (resAcquired existing)) :: Double
-            let remaining = resTtl existing - round elapsed
-            return (Left (resHolder existing, remaining))
+            return (Left (Busy (agentLabel (resHolder existing) reg) (resTtl existing - round elapsed)))
 
 -- | Release a shared resource
 cmdRelease :: Text -> Text -> IO ()
@@ -604,19 +473,7 @@ cmdReservations = do
   reservations <- readReservations
   now <- getCurrentTime
 
-  -- Clean up expired reservations
-  let (expired, active) = Map.partitionWithKey
-        (\k _ -> case Map.lookup k reservations of
-          Just r  -> isExpired now r
-          Nothing -> False)
-        reservations
-
-  -- Write cleaned up reservations if any expired
-  if not (Map.null expired)
-    then writeReservations (Map.difference reservations expired)
-    else return ()
-
-  let entries = map (buildResEntry now active) (Map.toList resources)
+  let entries = map (buildResEntry now reservations) (Map.toList resources)
   printJSON $ encode $ object
     [ "ok"        .= True
     , "resources" .= entries
@@ -634,7 +491,8 @@ buildResEntry now reservations (name, def) =
       | isExpired now r -> object
           [ "name"        .= name
           , "description" .= resDescription def
-          , "status"      .= ("available" :: Text)
+          , "status"      .= ("expired" :: Text)
+          , "holder"      .= resHolder r
           ]
       | otherwise ->
           let elapsed = realToFrac (diffUTCTime now (resAcquired r)) :: Double

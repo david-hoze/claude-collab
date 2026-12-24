@@ -4,11 +4,21 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Options.Applicative
 import System.Exit (exitWith, ExitCode(..))
-import Control.Exception (SomeException, catch)
+import Control.Exception (Handler(..), SomeException, catches, displayException, throwIO)
+import Data.Aeson (encode, object, (.=))
+import qualified Data.ByteString.Lazy.Char8 as BL8
+import Data.Version (showVersion)
+import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
+import System.Directory (getCurrentDirectory, setCurrentDirectory)
+import System.Environment (lookupEnv)
+import System.IO (hSetEncoding, stderr, stdout)
 
 import ClaudeCollab.Commands
+import ClaudeCollab.Hook
 import ClaudeCollab.Install (cmdInstall)
+import ClaudeCollab.Paths
 import ClaudeCollab.Registry (resolveAgent)
+import Paths_claude_collab (version)
 
 data Command
   = Init (Maybe Text) (Maybe Text)
@@ -23,6 +33,7 @@ data Command
   | Cleanup Text
   | Tee Text
   | Install
+  | Hook HookEvent
   deriving (Show)
 
 commandParser :: Parser Command
@@ -37,6 +48,7 @@ commandParser = hsubparser
   <> command "cleanup" (info cleanupParser (progDesc "Clean up an agent"))
   <> command "tee" (info teeParser (progDesc "Tee stdin to stdout and log"))
   <> command "install" (info installParser (progDesc "Install hooks and config into current repo"))
+  <> command "hook" (info hookParser (progDesc "Run by Claude Code's hooks (set up by install)"))
   )
 
 initParser :: Parser Command
@@ -56,13 +68,13 @@ filesParser = hsubparser
 
 filesClaimParser :: Parser Command
 filesClaimParser = FilesClaim
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
   <*> some (argument str (metavar "PATH..."))
   <*> switch (long "shared" <> help "Allow co-claiming with another agent")
 
 filesUnclaimParser :: Parser Command
 filesUnclaimParser = FilesUnclaim
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
   <*> some (argument str (metavar "PATH..."))
 
 filesStatusParser :: Parser Command
@@ -70,7 +82,7 @@ filesStatusParser = pure FilesStatus
 
 commitParser :: Parser Command
 commitParser = CommitCmd
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
   <*> option (T.pack <$> str)
       ( short 'm'
       <> metavar "MESSAGE"
@@ -78,7 +90,7 @@ commitParser = CommitCmd
 
 reserveParser :: Parser Command
 reserveParser = ReserveCmd
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
   <*> argument (T.pack <$> str) (metavar "RESOURCE")
   <*> optional (option auto
       ( long "ttl"
@@ -93,7 +105,7 @@ reserveParser = ReserveCmd
 
 releaseParser :: Parser Command
 releaseParser = ReleaseCmd
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
   <*> argument (T.pack <$> str) (metavar "RESOURCE")
 
 reservationsParser :: Parser Command
@@ -104,39 +116,79 @@ listParser = pure List
 
 cleanupParser :: Parser Command
 cleanupParser = Cleanup
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
 
 teeParser :: Parser Command
 teeParser = Tee
-  <$> argument (T.pack <$> str) (metavar "HASH|NAME")
+  <$> argument (T.pack <$> str) (metavar "AGENT" <> help "The agent's hash or name, or \"me\" for this Claude Code session")
 
 installParser :: Parser Command
 installParser = pure Install
 
+hookParser :: Parser Command
+hookParser = Hook <$> hsubparser
+  ( command "session-start" (info (pure SessionStart) (progDesc "Register the session"))
+  <> command "pre-edit" (info (pure PreEdit) (progDesc "Claim the file about to be edited"))
+  <> command "post-bash" (info (pure PostBash) (progDesc "Release committed files after a git commit"))
+  <> command "session-end" (info (pure SessionEnd) (progDesc "Unregister the session"))
+  )
+
+versionOption :: Parser (a -> a)
+versionOption = infoOption ("claude-collab " ++ showVersion version)
+  (long "version" <> help "Show the version")
+
 opts :: ParserInfo Command
-opts = info (commandParser <**> helper)
+opts = info (commandParser <**> helper <**> versionOption)
   ( fullDesc
   <> progDesc "Multi-agent coordination tool for Claude Code"
   <> header "claude-collab - coordinate multiple Claude Code agents" )
 
 main :: IO ()
 main = do
+  -- The same everywhere, whatever the system's language settings
+  setLocaleEncoding utf8
+  setFileSystemEncoding utf8
+  hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
   cmd <- execParser opts
-  runCommand cmd `catch` \(e :: SomeException) -> do
-    putStrLn $ "{\"ok\":false,\"error\":" ++ show (show e) ++ "}"
-    exitWith (ExitFailure 1)
+  run cmd `catches`
+    [ Handler $ \(code :: ExitCode) -> throwIO code
+    , Handler $ \(e :: SomeException) -> do
+        BL8.putStrLn $ encode $ object ["ok" .= False, "error" .= displayException e]
+        exitWith (ExitFailure 1)
+    ]
 
--- | Resolve name-or-hash for all commands except Init (which creates the agent).
-runCommand :: Command -> IO ()
-runCommand (Init mbHash mbName)              = cmdInit mbHash mbName
-runCommand (FilesClaim ref paths shared)     = resolveAgent ref >>= \h -> cmdFilesClaim h paths shared
-runCommand (FilesUnclaim ref paths)          = resolveAgent ref >>= \h -> cmdFilesUnclaim h paths
-runCommand FilesStatus                       = cmdFilesStatus
-runCommand (CommitCmd ref msg)               = resolveAgent ref >>= \h -> cmdCommit h msg
-runCommand (ReserveCmd ref res ttl to rel)    = resolveAgent ref >>= \h -> cmdReserve h res ttl to rel
-runCommand (ReleaseCmd ref res)              = resolveAgent ref >>= \h -> cmdRelease h res
-runCommand ReservationsCmd                   = cmdReservations
-runCommand List                              = cmdList
-runCommand (Cleanup ref)                     = resolveAgent ref >>= \h -> cmdCleanup h
-runCommand (Tee ref)                         = resolveAgent ref >>= \h -> cmdTee h
-runCommand Install                           = cmdInstall
+-- | Everything runs from the repository's root, where the coordination files are.
+run :: Command -> IO ()
+run cmd = do
+  cwd <- getCurrentDirectory
+  case cmd of
+    -- A session may have changed folder; its project stays the same
+    Hook _ -> lookupEnv "CLAUDE_PROJECT_DIR" >>= mapM_ setCurrentDirectory
+    _      -> pure ()
+  root <- repoRoot
+  setCurrentDirectory root
+  runCommand root cwd cmd
+
+-- | Resolve the agent for all commands except Init (which creates the agent).
+runCommand :: FilePath -> FilePath -> Command -> IO ()
+runCommand root cwd cmd = case cmd of
+  Init mbHash mbName          -> cmdInit mbHash mbName
+  FilesClaim ref paths shared -> do
+    h <- resolveAgent ref
+    ps <- mapM (toRepoPath root cwd) paths
+    cmdFilesClaim h ps shared
+  FilesUnclaim ref paths      -> do
+    h <- resolveAgent ref
+    ps <- mapM (toRepoPath root cwd) paths
+    cmdFilesUnclaim h ps
+  FilesStatus                 -> cmdFilesStatus
+  CommitCmd ref msg           -> resolveAgent ref >>= \h -> cmdCommit h msg
+  ReserveCmd ref res ttl to r -> resolveAgent ref >>= \h -> cmdReserve h res ttl to r
+  ReleaseCmd ref res          -> resolveAgent ref >>= \h -> cmdRelease h res
+  ReservationsCmd             -> cmdReservations
+  List                        -> cmdList
+  Cleanup ref                 -> resolveAgent ref >>= cmdCleanup
+  Tee ref                     -> resolveAgent ref >>= cmdTee
+  Install                     -> cmdInstall
+  Hook event                  -> runHook root cwd event

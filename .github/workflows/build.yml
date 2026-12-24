@@ -1,0 +1,77 @@
+# Builds and tests every push. A tag v* also makes a release with the programs.
+name: Build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x86_64, static: --enable-executable-static }
+          - { os: windows-latest, name: windows-x86_64 }
+          - { os: macos-latest, name: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        id: setup
+        with:
+          ghc-version: '9.6'
+          cabal-version: latest
+      - run: cabal configure --enable-tests ${{ matrix.static }} && cabal build all --dry-run
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: ${{ matrix.name }}-${{ steps.setup.outputs.ghc-version }}-${{ hashFiles('dist-newstyle/cache/plan.json') }}
+          restore-keys: ${{ matrix.name }}-${{ steps.setup.outputs.ghc-version }}-
+      - run: cabal build all
+      - run: cabal test --test-show-details=direct
+      - name: Pack
+        run: |
+          mkdir -p pack out
+          cp "$(cabal list-bin exe:claude-collab)" README.md CHANGELOG.md LICENSE pack/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp pack/claude-collab.exe out/
+          else
+            strip pack/claude-collab
+            tar czf out/claude-collab-${{ matrix.name }}.tar.gz -C pack .
+          fi
+          pack/claude-collab --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^version: *$version$" claude-collab.cabal
+          awk -v v="## $version " 'index($0, "## ") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --notes-file notes.md

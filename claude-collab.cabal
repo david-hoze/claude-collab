@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               claude-collab
-version:            0.1.0.0
+version:            0.2.0.0
 synopsis:           Cross-platform multi-agent coordination tool for Claude Code
 description:        Enables multiple Claude Code instances to coordinate while
                     working in the same repository. Provides file claims, resource
@@ -12,7 +12,7 @@ author:             David Hoze
 maintainer:         david-hoze
 homepage:           https://github.com/david-hoze/claude-collab
 bug-reports:        https://github.com/david-hoze/claude-collab/issues
-extra-source-files: CHANGELOG.md, LICENSE
+extra-source-files: CHANGELOG.md, docs/CLAUDE_COLLAB.md
 build-type:         Simple
 
 executable claude-collab
@@ -23,13 +23,18 @@ executable claude-collab
                   , ClaudeCollab.Registry
                   , ClaudeCollab.Git
                   , ClaudeCollab.Commands
+                  , ClaudeCollab.Hook
                   , ClaudeCollab.Install
+                  , ClaudeCollab.Paths
+                  , Paths_claude_collab
+  autogen-modules:  Paths_claude_collab
   build-depends:    base >= 4.17 && < 5
                   , aeson
                   , aeson-pretty
                   , bytestring
                   , containers
                   , directory
+                  , file-embed
                   , filepath
                   , optparse-applicative
                   , process
@@ -48,22 +53,20 @@ test-suite claude-collab-test
   main-is:          Spec.hs
   hs-source-dirs:   test, app
   other-modules:    ClaudeCollab.Types
-                  , ClaudeCollab.Lock
-                  , ClaudeCollab.Registry
                   , ClaudeCollab.Git
-                  , ClaudeCollab.Commands
+                  , ClaudeCollab.Lock
+                  , ClaudeCollab.Paths
+                  , ClaudeCollab.Registry
+  build-tool-depends: claude-collab:claude-collab
   build-depends:    base >= 4.17 && < 5
                   , aeson
-                  , aeson-pretty
                   , bytestring
                   , containers
                   , directory
                   , filepath
-                  , optparse-applicative
                   , process
                   , text
                   , time
-                  , vector
   default-language: Haskell2010
   default-extensions: OverloadedStrings
                     , DeriveGeneric

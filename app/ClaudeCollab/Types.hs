@@ -114,6 +114,9 @@ resourcesPath = agentsBaseDir ++ "/resources.json"
 reservationsPath :: FilePath
 reservationsPath = agentsBaseDir ++ "/reservations.json"
 
+registryLockDir :: FilePath
+registryLockDir = agentsBaseDir ++ "/.registry-lock"
+
 gitLockDir :: FilePath
 gitLockDir = agentsBaseDir ++ "/.git-lock"
 

@@ -12,10 +12,20 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileE
                          getTemporaryDirectory)
 import System.Exit (ExitCode(..), exitFailure)
 import System.FilePath ((</>), (<.>))
+import Data.List (isInfixOf, sort)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
+import Control.Monad (forM, forM_)
+import qualified Data.Aeson as A
+import qualified Data.Text as T
+import Data.Text.Encoding (decodeUtf8)
+import GHC.IO.Encoding (setFileSystemEncoding, setLocaleEncoding, utf8)
+import System.Environment (setEnv, unsetEnv)
 import System.IO (hFlush, stdout)
 import System.Process (readProcessWithExitCode)
 
 import ClaudeCollab.Types
+import ClaudeCollab.Git
+import ClaudeCollab.Paths
 import ClaudeCollab.Registry
 import ClaudeCollab.Lock
 
@@ -70,7 +80,7 @@ withTestDir action = do
   return result
 
 main :: IO ()
-main = withTestDir $ \_ -> do
+main = setLocaleEncoding utf8 >> setFileSystemEncoding utf8 >> withTestDir (\_ -> do
   putStrLn "claude-collab test suite"
   putStrLn "========================"
   results <- sequence
@@ -78,11 +88,12 @@ main = withTestDir $ \_ -> do
     , section "Registry" registryTests
     , section "Reservations" reservationTests
     , section "Integration" integrationTests
+    , section "End to end" endToEndTests
     ]
   let total = sum (map fst results)
       passed = sum (map snd results)
   putStrLn $ "\n" ++ show passed ++ "/" ++ show total ++ " tests passed."
-  if passed == total then return () else exitFailure
+  if passed == total then return () else exitFailure)
 
 section :: String -> IO (Int, Int) -> IO (Int, Int)
 section name action = do
@@ -364,5 +375,237 @@ integrationTests = do
         -- but we can verify the git operations work
         (code, _, _) <- readProcessWithExitCode "git" ["status", "--porcelain"] ""
         assert (code == ExitSuccess) "git status should succeed"
+    ]
+  return (length results, length (filter id results))
+
+-- End-to-end tests: the real program, in the test repository
+
+-- | Run claude-collab: its exit code, stdout and stderr.
+collab :: [String] -> IO (ExitCode, String, String)
+collab args = readProcessWithExitCode "claude-collab" args ""
+
+-- | Run a hook the way Claude Code does, for a session and a tool input.
+hook :: String -> T.Text -> [(T.Text, String)] -> IO (ExitCode, String, String)
+hook event session input = readProcessWithExitCode "claude-collab" ["hook", event] $
+  T.unpack $ decodeUtf8 $ BL.toStrict $ encode $ Map.fromList
+    [ ("session_id" :: T.Text, A.toJSON session)
+    , ("tool_input", A.toJSON (Map.fromList input)) ]
+
+git' :: [String] -> IO String
+git' args = do
+  (_, out, _) <- readProcessWithExitCode "git" args ""
+  return out
+
+-- | The files in the last commit.
+lastCommit :: IO [String]
+lastCommit = sort . lines <$> git' ["show", "--name-only", "--format=", "HEAD"]
+
+claimsOf :: T.Text -> IO [FilePath]
+claimsOf hash = maybe [] (Map.keys . agentClaimed) . Map.lookup hash <$> readRegistry
+
+-- | Start from committed files a, b and s, and agents aaaaaaaa and bbbbbbbb.
+fresh :: IO TestResult -> IO TestResult
+fresh test = do
+  _ <- git' ["reset", "--hard", "--quiet"]
+  _ <- try (removeDirectoryRecursive ".claude") :: IO (Either SomeException ())
+  forM_ ["a.txt", "b.txt", "s.txt"] $ \f -> writeFile f "start\n"
+  _ <- git' ["add", "-A"]
+  _ <- git' ["commit", "--quiet", "--allow-empty", "-m", "start"]
+  writeFile ".git/info/exclude" ".claude/\n"
+  _ <- collab ["init", "aaaaaaaa", "--name", "A"]
+  _ <- collab ["init", "bbbbbbbb", "--name", "B"]
+  test
+
+endToEndTests :: IO (Int, Int)
+endToEndTests = do
+  unsetEnv "CLAUDE_PROJECT_DIR"
+  here <- getCurrentDirectory
+  let e2e name = runTest name . fresh
+      sessionA = "aaaaaaaa-1111"
+      sessionB = "bbbbbbbb-2222"
+      edit session f = hook "pre-edit" session [("file_path", here </> f)]
+  results <- sequence
+    [ runTest "git status -z output is parsed" $
+        assert (parseGitStatus " M a b.txt\0?? n/\233.txt\0"
+                == [GitFileStatus "M" "a b.txt", GitFileStatus "??" "n/\233.txt"])
+          "should split entries and keep spaces"
+
+    , runTest "paths become relative to the root" $ do
+        root <- repoRoot
+        createDirectoryIfMissing True "sub"
+        a <- toRepoPath root (here </> "sub") (here </> "a.txt")
+        b <- toRepoPath root (here </> "sub") "new.txt"
+        c <- toRepoPath root (here </> "sub") (".." </> "a.txt")
+        assert ([a, b, c] == ["a.txt", "sub/new.txt", "a.txt"]) (show [a, b, c])
+
+    , e2e "a file claimed by the hook (absolute path) is committed" $ do
+        appendFile "a.txt" "x\n"
+        (code, _, err) <- edit sessionA "a.txt"
+        _ <- collab ["commit", "A", "-m", "change a"]
+        files <- lastCommit
+        claims <- claimsOf "aaaaaaaa"
+        assert (code == ExitSuccess && files == ["a.txt"] && null claims) (show (code, err, files, claims))
+
+    , e2e "the hook stops an edit of another agent's file" $ do
+        _ <- edit sessionA "a.txt"
+        (code, _, err) <- edit sessionB "a.txt"
+        (own, _, _) <- edit sessionA "a.txt"
+        b <- claimsOf "bbbbbbbb"
+        assert (code == ExitFailure 2 && "agent-aaaaaaaa" `isInfixOf` err
+                && own == ExitSuccess && null b) (show (code, err, own, b))
+
+    , e2e "each session claims for itself" $ do
+        _ <- edit sessionA "a.txt"
+        _ <- edit sessionB "b.txt"
+        a <- claimsOf "aaaaaaaa"
+        b <- claimsOf "bbbbbbbb"
+        assert (a == ["a.txt"] && b == ["b.txt"]) (show (a, b))
+
+    , e2e "one session's end leaves the other registered" $ do
+        _ <- edit sessionB "b.txt"
+        _ <- hook "session-end" sessionA []
+        reg <- readRegistry
+        b <- claimsOf "bbbbbbbb"
+        assert (Map.keys reg == ["bbbbbbbb"] && b == ["b.txt"]) (show (Map.keys reg, b))
+
+    , e2e "starting again keeps the claims" $ do
+        _ <- edit sessionA "a.txt"
+        (_, out, _) <- hook "session-start" sessionA []
+        a <- claimsOf "aaaaaaaa"
+        assert (a == ["a.txt"] && "agent-aaaaaaaa" `isInfixOf` out) (show (a, out))
+
+    , e2e "the hook skips ignored files and files outside" $ do
+        writeFile ".git/info/exclude" ".claude/\n*.log\n"
+        (c1, _, _) <- edit sessionA "x.log"
+        (c2, _, _) <- hook "pre-edit" sessionA [("file_path", here </> ".." </> "outside.txt")]
+        a <- claimsOf "aaaaaaaa"
+        assert (c1 == ExitSuccess && c2 == ExitSuccess && null a) (show (c1, c2, a))
+
+    , e2e "a plain git commit releases the agent's files" $ do
+        _ <- edit sessionA "a.txt"
+        _ <- edit sessionB "b.txt"
+        appendFile "a.txt" "x\n"
+        _ <- git' ["commit", "-am", "plain"]
+        _ <- hook "post-bash" sessionA [("command", "git commit -am plain")]
+        a <- claimsOf "aaaaaaaa"
+        b <- claimsOf "bbbbbbbb"
+        assert (null a && b == ["b.txt"]) (show (a, b))
+
+    , e2e "me is the session running the command" $ do
+        setEnv "CLAUDE_CODE_SESSION_ID" "cccccccc-3333"
+        (code, out, _) <- collab ["files", "claim", "me", "a.txt"]
+        unsetEnv "CLAUDE_CODE_SESSION_ID"
+        c <- claimsOf "cccccccc"
+        assert (code == ExitSuccess && c == ["a.txt"]) (show (code, out, c))
+
+    , e2e "new files in new folders, with spaces and accents, are committed" $ do
+        createDirectoryIfMissing True ("new" </> "deep")
+        let names = ["new/deep/a file.txt", "new/deep/caf\233.txt"]
+        forM_ names $ \f -> writeFile f "x"
+        _ <- collab (["files", "claim", "A"] ++ names)
+        (code, out, _) <- collab ["commit", "A", "-m", "new"]
+        n <- length <$> lastCommit
+        assert (code == ExitSuccess && n == 2) (show (code, out, n))
+
+    , e2e "deleted and moved files are committed" $ do
+        _ <- git' ["mv", "a.txt", "moved.txt"]
+        removeFile "b.txt"
+        _ <- collab ["files", "claim", "A", "a.txt", "moved.txt", "b.txt"]
+        (code, out, _) <- collab ["commit", "A", "-m", "move and delete"]
+        st <- git' ["status", "--porcelain"]
+        assert (code == ExitSuccess && null st) (show (code, out, st))
+
+    , e2e "another agent's staged files stay out of a commit" $ do
+        appendFile "a.txt" "x\n"
+        appendFile "b.txt" "x\n"
+        _ <- git' ["add", "b.txt"]
+        _ <- collab ["files", "claim", "A", "a.txt"]
+        _ <- collab ["commit", "A", "-m", "only a"]
+        files <- lastCommit
+        staged <- git' ["diff", "--cached", "--name-only"]
+        assert (files == ["a.txt"] && staged == "b.txt\n") (show (files, staged))
+
+    , e2e "commands work from a subfolder" $ do
+        createDirectoryIfMissing True "sub"
+        writeFile ("sub" </> "f.txt") "x"
+        setCurrentDirectory "sub"
+        _ <- collab ["files", "claim", "A", "f.txt"]
+        (code, out, _) <- collab ["commit", "A", "-m", "from sub"]
+        setCurrentDirectory here
+        files <- lastCommit
+        assert (code == ExitSuccess && files == ["sub/f.txt"]) (show (code, out, files))
+
+    , e2e "a shared file waits for both, and takes along what was staged with it" $ do
+        appendFile "s.txt" "A\n"
+        appendFile "a.txt" "A\n"
+        _ <- collab ["files", "claim", "A", "s.txt", "a.txt"]
+        (refused, _, _) <- collab ["files", "claim", "B", "s.txt"]
+        _ <- collab ["files", "claim", "B", "s.txt", "--shared"]
+        _ <- collab ["commit", "A", "-m", "A part"]
+        before <- git' ["log", "-1", "--format=%s"]
+        (again, _, _) <- collab ["commit", "A", "-m", "again"]
+        appendFile "s.txt" "B\n"
+        _ <- collab ["commit", "B", "-m", "B part"]
+        files <- lastCommit
+        msg <- git' ["log", "-1", "--format=%B"]
+        a <- claimsOf "aaaaaaaa"
+        b <- claimsOf "bbbbbbbb"
+        assert (refused == ExitFailure 1 && before == "start\n" && again == ExitFailure 1
+                && files == ["a.txt", "s.txt"] && "A part" `isInfixOf` msg
+                && "B part" `isInfixOf` msg && null a && null b)
+          (show (refused, before, again, files, msg, a, b))
+
+    , e2e "staged files can be committed when the other agent has left" $ do
+        appendFile "s.txt" "A\n"
+        _ <- collab ["files", "claim", "A", "s.txt"]
+        _ <- collab ["files", "claim", "B", "s.txt", "--shared"]
+        _ <- collab ["commit", "A", "-m", "A part"]
+        _ <- collab ["cleanup", "B"]
+        (code, out, _) <- collab ["commit", "A", "-m", "finish"]
+        files <- lastCommit
+        assert (code == ExitSuccess && files == ["s.txt"]) (show (code, out, files))
+
+    , e2e "claims made at the same moment are all kept" $ do
+        done <- forM [1 .. 20 :: Int] $ \i -> do
+          v <- newEmptyMVar
+          _ <- forkIO (collab ["files", "claim", "A", "f" ++ show i] >>= putMVar v)
+          return v
+        mapM_ takeMVar done
+        n <- length <$> claimsOf "aaaaaaaa"
+        assert (n == 20) (show n ++ " of 20 kept")
+
+    , e2e "a busy resource times out with exit code 2" $ do
+        _ <- collab ["reserve", "A", "build"]
+        (code, _, _) <- collab ["reserve", "B", "build", "--timeout", "1"]
+        assert (code == ExitFailure 2) (show code)
+
+    , e2e "an expired reservation isn't taken over while its holder is there" $ do
+        now <- getCurrentTime
+        writeTestReservations (Map.singleton "build" (Reservation "aaaaaaaa" (addUTCTime (-400) now) 300 Nothing))
+        (_, listed, _) <- collab ["reservations"]
+        (code, out, _) <- collab ["reserve", "B", "build"]
+        _ <- collab ["cleanup", "A"]
+        (after, _, _) <- collab ["reserve", "B", "build"]
+        assert ("expired" `isInfixOf` listed && code == ExitFailure 1
+                && "stale_reservation" `isInfixOf` out && after == ExitSuccess)
+          (show (listed, code, out, after))
+
+    , e2e "install keeps existing settings, and a second run changes nothing" $ do
+        createDirectoryIfMissing True ".claude/hooks"
+        writeFile ".claude/hooks/pre-edit-claim.sh" "old"
+        writeFile ".claude/settings.json" $
+          "{\"model\":\"x\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"mine\"}]},"
+          ++ "{\"matcher\":\"Edit|Write\",\"command\":\"bash .claude/hooks/pre-edit-claim.sh\"}]}}"
+        (code, out, _) <- collab ["install"]
+        let files = [".claude/settings.json", "CLAUDE.md", ".gitignore", "CLAUDE_COLLAB.md"]
+        first <- mapM BS.readFile files
+        _ <- collab ["install"]
+        second <- mapM BS.readFile files
+        settings <- readFile ".claude/settings.json"
+        oldScript <- doesFileExist ".claude/hooks/pre-edit-claim.sh"
+        assert (code == ExitSuccess && first == second && not oldScript
+                && all (`isInfixOf` settings) ["\"model\"", "\"mine\"", "hook pre-edit", "hook session-end"]
+                && not ("pre-edit-claim.sh" `isInfixOf` settings))
+          (show (code, out, settings))
     ]
   return (length results, length (filter id results))
