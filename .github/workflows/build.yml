@@ -31,11 +31,19 @@ jobs:
           ghc-version: '9.6'
           cabal-version: latest
       - run: cabal configure --enable-tests ${{ matrix.static }} && cabal build all --dry-run
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: ${{ steps.setup.outputs.cabal-store }}
           key: ${{ matrix.name }}-${{ steps.setup.outputs.ghc-version }}-${{ hashFiles('dist-newstyle/cache/plan.json') }}
           restore-keys: ${{ matrix.name }}-${{ steps.setup.outputs.ghc-version }}-
+      - run: cabal build all --only-dependencies
+      # Saved before our own code is built, so a failing build or test doesn't lose it
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - run: cabal build all
       - run: cabal test --test-show-details=direct
       - name: Pack

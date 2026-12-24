@@ -13,11 +13,14 @@ When multiple Claude Code agents work on the same codebase simultaneously, they 
 
 ## Quick start
 
-Build and install:
+Install the program from the [latest release](https://github.com/david-hoze/claude-collab/releases/latest). Linux (x86_64):
 
 ```bash
-cabal build && cabal install
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/david-hoze/claude-collab/releases/latest/download/claude-collab-linux-x86_64.tar.gz | tar xz -C ~/.local/bin ./claude-collab
 ```
+
+macOS (Apple silicon): the same with `claude-collab-macos-arm64.tar.gz`. Windows: put `claude-collab.exe` in a folder on your PATH.
 
 Set up a project:
 
@@ -30,7 +33,7 @@ This installs Claude Code hooks and configuration into your repo. From here, ope
 
 1. Each agent registers on session start
 2. Files are auto-claimed before edits
-3. Agents commit through the tool: `claude-collab commit <agent> -m "message"`
+3. Agents commit through the tool: `claude-collab commit me -m "message"`
 4. Agents clean up on session end
 
 ## How it works
@@ -43,29 +46,30 @@ This installs Claude Code hooks and configuration into your repo. From here, ope
 
 **Resource reservations** provide exclusive access to shared resources (test suite, build system). An agent reserves a resource, does its work, and releases it. If busy, the tool polls until the resource is free or times out.
 
-**Hooks** automate the workflow. The `install` command sets up three Claude Code hooks:
-- **SessionStart** — auto-registers the agent
-- **PreToolUse** (Edit/Write) — auto-claims files before editing
-- **SessionEnd** — auto-cleanup
+**Hooks** automate the workflow. The `install` command sets up four Claude Code hooks, which run the program itself (`claude-collab hook ...`):
+- **SessionStart**: registers the session as an agent
+- **PreToolUse** (Edit/Write): claims the file, or stops the edit if another agent has it
+- **PostToolUse** (Bash): after a plain `git commit`, releases the agent's committed files
+- **SessionEnd**: unregisters that session
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
 | `init [HASH] [--name NAME]` | Register as an agent |
-| `install` | Install hooks and config into current repo |
-| `files claim <HASH\|NAME> <paths...> [--shared]` | Claim files for editing |
-| `files unclaim <HASH\|NAME> <paths...>` | Release file claims |
+| `install` | Install hooks and config into the current repo, or bring an older setup up to date |
+| `files claim <AGENT> <paths...> [--shared]` | Claim files for editing |
+| `files unclaim <AGENT> <paths...>` | Release file claims |
 | `files status` | Show all dirty files and their owners |
-| `commit <HASH\|NAME> -m <msg>` | Commit claimed files |
-| `reserve <HASH\|NAME> <resource> [--ttl N] [--timeout N] [--renew]` | Reserve a shared resource |
-| `release <HASH\|NAME> <resource>` | Release a reserved resource |
+| `commit <AGENT> -m <msg>` | Commit claimed files |
+| `reserve <AGENT> <resource> [--ttl N] [--timeout N] [--renew]` | Reserve a shared resource |
+| `release <AGENT> <resource>` | Release a reserved resource |
 | `reservations` | Show resource status |
 | `list` | List all agents |
-| `cleanup <HASH\|NAME>` | Unregister and clean up |
-| `tee <HASH\|NAME>` | Pipe stdin to stdout + log file |
+| `cleanup <AGENT>` | Unregister and clean up |
+| `tee <AGENT>` | Pipe stdin to stdout + log file |
 
-All commands that take `HASH|NAME` accept either the agent hash or the human-readable name registered with `--name`.
+`AGENT` is an agent's hash, its name, or `me`: the Claude Code session running the command.
 
 See [docs/spec.md](docs/spec.md) for the full command reference.
 
@@ -90,6 +94,8 @@ To run tests:
 ```bash
 cabal test
 ```
+
+GitHub builds and tests every push on Linux, Windows and macOS. To release: set the version in `claude-collab.cabal`, add its section to `CHANGELOG.md`, and push a tag (`v0.2.0.0`).
 
 ## Documentation
 

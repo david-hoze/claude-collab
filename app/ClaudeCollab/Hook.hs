@@ -62,8 +62,9 @@ runHook root cwd event = do
 sessionStart :: Text -> IO ()
 sessionStart hash = do
   registerAgent hash (Just (sessionName hash))
-  others <- Map.delete hash <$> readRegistry
-  let me = T.unpack (sessionName hash)
+  reg <- readRegistry
+  let others = Map.delete hash reg
+      me = T.unpack (agentLabel hash reg)
   putStrLn $ "claude-collab: you are " ++ me ++ " in this repository. Commit with"
     ++ " `claude-collab commit me -m \"message\"`, not with git commit."
   unless (Map.null others) $

@@ -3,13 +3,13 @@
 You are one of multiple Claude Code agents working in this repository.
 A coordination tool `claude-collab` is available in your PATH.
 
-## Automatic registration
+## Who you are
 
-A SessionStart hook (`session-start-init.sh`) automatically runs `claude-collab init` when your session begins, using a name derived from your session ID (e.g. `agent-a3f8b201`). You do NOT need to register manually.
+Your session is registered automatically, under a name from its ID (e.g. `agent-a3f8b201`). In every command, `me` stands for you: `claude-collab commit me -m "message"`. `claude-collab list` shows all agents and what they've claimed.
 
 ## Messaging
 
-Use **Claude Code's native messaging system** to communicate with other agents. The `send` and `read` commands have been removed.
+Use **Claude Code's native messaging system** to communicate with other agents.
 
 ## Shared working directory
 
@@ -19,38 +19,38 @@ All agents run in the same repository directory. When another agent commits or p
 
 **Coordinate builds when binaries are locked.** If you need to build and install but the shared binary is locked (another agent is mid-test), message the other agent and ask them to pause so you can build. Don't wait silently for locks to clear — direct communication is faster.
 
-## Hooks — automatic init, claim, and cleanup
+## Hooks: what happens by itself
 
-Three hooks in `.claude/hooks/` automate the collaboration workflow:
+- **Session start:** you're registered.
+- **Before Edit/Write:** the file is claimed for you. If another agent has it, the edit is stopped and you're told who.
+- **After a plain `git commit`:** your claims on files that are now clean are released.
+- **Session end:** your claims and reservations are released. Commit first.
 
-- **`session-start-init.sh`** (SessionStart) — automatically runs `claude-collab init` to register the agent.
-- **`pre-edit-claim.sh`** (PreToolUse on Edit|Write) — automatically runs `claude-collab files claim` before every file edit. You do NOT need to manually claim files.
-- **`session-end-cleanup.sh`** (SessionEnd) — automatically runs `claude-collab cleanup` when your session ends. You do NOT need to manually clean up.
-
-**What you still do manually:**
-- `claude-collab commit $HASH -m "message"` when you're done with your feature — commit deliberately, not after every edit
+**What you do yourself:**
+- `claude-collab commit me -m "message"` when you're done with your feature: deliberately, not after every edit.
+- Files you change **through the shell** (sed, scripts, generators, git mv) aren't claimed by a hook. Claim them first: `claude-collab files claim me <paths...>`. Claim both names of a moved file.
 
 ## The one rule
 
-**Commit through the tool.** Run `claude-collab commit $HASH -m "message"` instead of raw git. NEVER run `git add`, `git commit`, or `git checkout` directly.
+**Commit through the tool.** Run `claude-collab commit me -m "message"` instead of raw git. NEVER run `git add`, `git commit`, or `git checkout` directly.
 
 ## The workflow: edit → commit
 
 ```
 # ... edit files ...                          # 1. Edit (claim is automatic via hook)
-claude-collab commit $HASH -m "message"       # 2. Commit when feature is done (stages, commits, and unclaims)
+claude-collab commit me -m "message"          # 2. Commit when feature is done (stages, commits, and unclaims)
 ```
 
-`commit` automatically unclaims the committed files — you do NOT need to run `files unclaim` afterward. Never unclaim files without committing first, or your changes will be untracked dirty files that no agent owns.
+`commit` takes only your claimed files, whatever else is changed or staged, and unclaims them — you do NOT need to run `files unclaim` afterward. Never unclaim files without committing first, or your changes will be untracked dirty files that no agent owns.
 
 ## When a claim is rejected
 
-If `files claim` fails because another agent has the file:
+If an edit is stopped, or `files claim` fails, because another agent has the file:
 
 1. Message the other agent using Claude Code's native messaging to negotiate who edits what, or whether to co-claim.
 2. Once agreed, co-claim:
 ```
-claude-collab files claim $HASH <file> --shared
+claude-collab files claim me <file> --shared
 ```
 
 ## Committing shared files
@@ -70,9 +70,9 @@ Run `claude-collab reservations` to check what's available.
 
 Before running tests, builds, or package installs:
 ```
-claude-collab reserve $HASH test
+claude-collab reserve me test
 npm test
-claude-collab release $HASH test
+claude-collab release me test
 ```
 
 If the resource is busy, the command waits until it's free. Always release when done.
@@ -83,11 +83,13 @@ If the resource's TTL has expired (stale reservation), `reserve` will **fail** a
 2. Wait for their response.
 3. Once they release, retry `claude-collab reserve`.
 
+If the holder's session has ended without cleaning up, `reserve` takes the resource over by itself once it's expired; if `claude-collab list` still shows a session that no longer exists, `claude-collab cleanup <agent>` removes it.
+
 Never try to work around a stale reservation. The holder may still be actively using it (TTL was just too short).
 
 If you need to release and immediately re-reserve (e.g., running tests again), use `--renew` to do it atomically:
 ```
-claude-collab reserve $HASH test --renew
+claude-collab reserve me test --renew
 ```
 This avoids a race condition where another agent grabs the resource between your `release` and `reserve`.
 

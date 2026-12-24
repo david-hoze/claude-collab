@@ -14,6 +14,8 @@ app/
 │   ├── Lock.hs                # mkdir-based locking
 │   ├── Registry.hs            # registry.json read/write
 │   ├── Git.hs                 # git status/add/commit wrappers
+│   ├── Paths.hs              # Repository root, paths relative to it
+│   ├── Hook.hs               # The Claude Code hooks
 │   ├── Commands.hs            # All command implementations
 │   └── Install.hs             # Install hooks, config, and resources into a repo
 test/
@@ -35,39 +37,39 @@ test/
 
 ### mkdir locks
 
-The only locking mechanism. `mkdir` is atomic on NTFS, ext4, APFS, and HFS+. Two lock directories:
+The only locking mechanism. `mkdir` is atomic on NTFS, ext4, APFS, and HFS+. Three lock directories:
 
 | Lock | Path | Stale timeout | Used by |
 |------|------|---------------|---------|
-| Git | `.claude/agents/.git-lock/` | 30s | `commit` (git commit serialization) |
+| Git | `.claude/agents/.git-lock/` | 120s | `commit` (one at a time) |
+| Registry | `.claude/agents/.registry-lock/` | 10s | every change to `registry.json` |
 | Reserve | `.claude/agents/.reserve-lock/` | 5s | `reserve`, `release`, `cleanup` |
 
 Behavior: spin-retry every 20ms. If the lock directory is older than the stale timeout, force-break it (rmdir + retry).
 
 ### Atomic file writes
 
-All JSON file writes use write-to-temp-then-rename. On Windows, the destination is removed before renaming (Windows `rename` fails if target exists).
+All JSON file writes use write-to-temp-then-rename.
 
 ### Registry writes
 
-`registry.json` uses read-modify-write without a lock. There's a small race window between read and rename, but agents operate at human speed, so collisions are unlikely.
+Every read-modify-write of `registry.json` holds the registry lock. `commit` decides on a snapshot, runs git without that lock, and then removes only the claims it saw in the snapshot.
 
 ## Path handling
 
-All file paths are normalized: backslashes are converted to forward slashes before comparison or storage. This allows Windows and Unix path styles to coexist in the registry.
+File paths are stored relative to the repository's root, with forward slashes, whichever way they were given. Folders are resolved through symbolic links; a link that is itself in the repository stays itself.
 
 ## Git integration
 
 Uses `readProcessWithExitCode` to run:
-- `git status --porcelain` — parsed into (status, path) pairs
-- `git add <files>` — stages specific files
-- `git commit -m <message>` — commit hash extracted from output
-
-The commit hash extraction parses the `[branch hash]` pattern from git's output. Falls back to the first 40 characters if the pattern doesn't match.
+- `git status --porcelain -z --untracked-files=all --no-renames`: exact names, every new file by itself
+- `git add` / `git rm --cached`: stages specific files, deleted ones too
+- `git commit -m <message> -- <files>`: commits only these files
+- `git rev-parse --short HEAD`: the commit's hash
 
 ## Test coverage
 
-Tests across 4 sections:
+Tests across 5 sections:
 
 | Section | Coverage |
 |---------|----------|
@@ -75,12 +77,16 @@ Tests across 4 sections:
 | Registry | Empty read, write/read, modify |
 | Reservations | Defaults, reserve, release, expiry detection, holder check |
 | Integration | Claim, conflict detection, co-claim, git operations |
+| End to end | The real program: hooks, commits, shared files, simultaneous claims, reservations, install |
 
 Tests run in a temporary directory with a fresh git repo.
 
 ## Known limitations
 
-- `reservations` command cleans up expired entries, but nothing else does proactively — expired reservations persist until someone reads them.
+- Files changed through the shell aren't claimed by a hook; the agent has to claim them.
+- Files in submodules aren't claimed or committed.
+- A session that crashes stays registered until `cleanup`.
+- git can't commit selected files in the middle of a merge, so `commit` fails there.
 - The `purpose` field on reservations is declared in the type but never set by any command.
 - No `--purpose` flag on `reserve`.
 - `tee` appends to the log file without rotation or size limits.

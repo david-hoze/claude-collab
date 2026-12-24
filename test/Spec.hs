@@ -451,7 +451,7 @@ endToEndTests = do
         (code, _, err) <- edit sessionB "a.txt"
         (own, _, _) <- edit sessionA "a.txt"
         b <- claimsOf "bbbbbbbb"
-        assert (code == ExitFailure 2 && "agent-aaaaaaaa" `isInfixOf` err
+        assert (code == ExitFailure 2 && "claimed by A," `isInfixOf` err
                 && own == ExitSuccess && null b) (show (code, err, own, b))
 
     , e2e "each session claims for itself" $ do
@@ -472,7 +472,7 @@ endToEndTests = do
         _ <- edit sessionA "a.txt"
         (_, out, _) <- hook "session-start" sessionA []
         a <- claimsOf "aaaaaaaa"
-        assert (a == ["a.txt"] && "agent-aaaaaaaa" `isInfixOf` out) (show (a, out))
+        assert (a == ["a.txt"] && "you are A " `isInfixOf` out) (show (a, out))
 
     , e2e "the hook skips ignored files and files outside" $ do
         writeFile ".git/info/exclude" ".claude/\n*.log\n"

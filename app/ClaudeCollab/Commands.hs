@@ -19,7 +19,7 @@ module ClaudeCollab.Commands
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, try)
 import Data.Aeson (Value, eitherDecodeStrict', encode, object, (.=))
-import Data.List (nub, partition)
+import Data.List (nub)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
@@ -87,6 +87,11 @@ cmdInit mbHash mbName = do
     else return ()
 
   registerAgent hash mbName
+  -- A name asked for here replaces an earlier one
+  case mbName of
+    Nothing -> return ()
+    Just _  -> modifyRegistry $ \reg ->
+      return (Map.adjust (\info -> info { agentName = mbName }) hash reg, ())
 
   -- Print result
   printJSON $ encode $ object $
@@ -215,8 +220,14 @@ cmdCommit hash commitMsg = do
         waitingOn fp = [ h | (h, cs) <- findClaimers fp (Map.delete hash reg), not (claimStaged cs) ]
         isDirty = (`elem` dirty)
         new = filter isDirty (Map.keys newClaims)
-        -- Staged earlier; ready once nobody is left to wait for
-        (ready, held) = partition (null . waitingOn) (filter isDirty (Map.keys stagedClaims))
+        -- Staged earlier. Files staged by one commit stay together: they're
+        -- ready once none of them waits for anybody.
+        waitingMsgs = nub [ claimCommitMsg cs | (fp, cs) <- Map.toList stagedClaims
+                                              , isDirty fp, not (null (waitingOn fp)) ]
+        (heldClaims, readyClaims) = Map.partition ((`elem` waitingMsgs) . claimCommitMsg)
+          (Map.filterWithKey (\fp _ -> isDirty fp) stagedClaims)
+        ready = Map.keys readyClaims
+        held = Map.keys heldClaims
         blocked = Map.fromList [ (fp, hs) | fp <- new, let hs = waitingOn fp, not (null hs) ]
 
     if null new && null ready
@@ -229,7 +240,7 @@ cmdCommit hash commitMsg = do
             , "message" .= ("No dirty claimed files to commit" :: Text)
             ]
         else do
-          let waits = Map.fromList [ (fp, waitingOn fp) | fp <- held ]
+          let waits = Map.fromList [ (fp, hs) | fp <- held, let hs = waitingOn fp, not (null hs) ]
           printError "WARNING: All claimed files are already staged, waiting on another agent."
           printJSON $ encode $ object
             [ "ok"         .= False
@@ -341,7 +352,7 @@ cmdCleanup hash = do
 
 readResources :: IO Resources
 readResources = do
-  result <- try (BS.readFile resourcesPath) :: IO (Either SomeException BS.ByteString)
+  result <- try (retrying (BS.readFile resourcesPath)) :: IO (Either SomeException BS.ByteString)
   case result of
     Left _  -> return Map.empty
     Right bs -> case eitherDecodeStrict' bs of
@@ -350,7 +361,7 @@ readResources = do
 
 readReservations :: IO Reservations
 readReservations = do
-  result <- try (BS.readFile reservationsPath) :: IO (Either SomeException BS.ByteString)
+  result <- try (retrying (BS.readFile reservationsPath)) :: IO (Either SomeException BS.ByteString)
   case result of
     Left _  -> return Map.empty
     Right bs -> case eitherDecodeStrict' bs of
@@ -361,7 +372,7 @@ writeReservations :: Reservations -> IO ()
 writeReservations res = do
   let tmpPath = reservationsPath <.> "tmp"
   BL.writeFile tmpPath (encode res)
-  renameFile tmpPath reservationsPath
+  retrying (renameFile tmpPath reservationsPath)
 
 isExpired :: UTCTime -> Reservation -> Bool
 isExpired now r =

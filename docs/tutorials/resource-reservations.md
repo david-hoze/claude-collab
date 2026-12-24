@@ -8,8 +8,9 @@ When you run `claude-collab install`, it creates `.claude/agents/resources.json`
 
 ```json
 {
-  "build": {"default_ttl": 300, "description": "Build / compile"},
-  "test": {"default_ttl": 1200, "description": "Test suite"}
+  "build": {"default_ttl": 1800, "description": "Build / compile"},
+  "install": {"default_ttl": 1800, "description": "Package installation (npm, pip, etc.)"},
+  "test": {"default_ttl": 1800, "description": "Test suite"}
 }
 ```
 
@@ -24,10 +25,10 @@ claude-collab reserve agent-a3f8 test
 ```
 
 ```json
-{"ok": true, "resource": "test", "ttl": 1200}
+{"ok": true, "resource": "test", "ttl": 1800}
 ```
 
-The agent now has exclusive access to the test suite for 1200 seconds (20 minutes).
+The agent now has exclusive access to the test suite for 1800 seconds (30 minutes).
 
 ### Run your tests, then release
 
@@ -62,11 +63,13 @@ If the resource isn't freed in time, the command exits with code 2:
 
 ## Stale reservations (TTL expiry)
 
-If an agent crashes or forgets to release, the reservation expires after its TTL. When another agent tries to reserve an expired resource, it takes over with a warning:
+A reservation expires after its TTL, but its holder may still be using the resource. So `reserve` doesn't take it over while the holder is registered: it fails at once and names them.
 
+```json
+{"ok": false, "error": "stale_reservation", "resource": "test", "holder": "agent-a3f8"}
 ```
-stderr: Taking over expired reservation for test (was held by agent-a3f8)
-```
+
+Message the holder. If that session no longer exists (it crashed), `claude-collab cleanup agent-a3f8` removes it with its reservations.
 
 You can also check reservation status:
 
@@ -109,5 +112,5 @@ This reserves the build resource for 60 seconds instead of the default 300.
 - Reserve before running tests, builds, or any exclusive operation
 - The tool polls automatically when a resource is busy — no need to retry manually
 - Use `--renew` for back-to-back reservations to avoid race conditions
-- Stale reservations (past TTL) are automatically taken over
+- Stale reservations (past TTL) are taken over only when their holder is gone
 - `cleanup` releases all of an agent's reservations

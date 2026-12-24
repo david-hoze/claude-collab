@@ -33,17 +33,21 @@ No rigid locks on files, no mutexes — the only hard serialization is the physi
 ```
 claude-collab init [HASH] [--name NAME]
 claude-collab install
-claude-collab files claim <HASH|NAME> <path> [<path>...] [--shared]
-claude-collab files unclaim <HASH|NAME> <path> [<path>...]
+claude-collab files claim <AGENT> <path> [<path>...] [--shared]
+claude-collab files unclaim <AGENT> <path> [<path>...]
 claude-collab files status
-claude-collab commit <HASH|NAME> -m <message>
-claude-collab reserve <HASH|NAME> <resource> [--ttl SECONDS] [--timeout SECONDS] [--renew]
-claude-collab release <HASH|NAME> <resource>
+claude-collab commit <AGENT> -m <message>
+claude-collab reserve <AGENT> <resource> [--ttl SECONDS] [--timeout SECONDS] [--renew]
+claude-collab release <AGENT> <resource>
 claude-collab reservations
 claude-collab list
-claude-collab cleanup <HASH|NAME>
-claude-collab tee <HASH|NAME>
+claude-collab cleanup <AGENT>
+claude-collab tee <AGENT>
 ```
+
+`AGENT` is an agent's hash, its name, or `me`: the Claude Code session running the command (from `CLAUDE_CODE_SESSION_ID`), registered if it isn't yet.
+
+Commands run from any folder of the repository. Paths may be absolute or relative to the current folder; they're stored relative to the repository's root.
 
 All commands print JSON to stdout and diagnostics/warnings to stderr.
 
@@ -68,7 +72,7 @@ Registers a new agent and sets up the working environment.
    }
    ```
 3. Creates `reservations.json` as `{}` if it doesn't exist.
-4. Adds an entry to `registry.json` with `started` timestamp, empty `claimed` map, `status: "active"`, and optional `agentName`.
+4. Adds an entry to `registry.json` (an agent that is already registered keeps its claims) with `started` timestamp, empty `claimed` map, `status: "active"`, and optional `agentName`.
 
 **Output:** `{"ok": true, "hash": "<hash>", "agent_dir": ".claude/agents/<hash>"}`
 
@@ -76,18 +80,25 @@ Registers a new agent and sets up the working environment.
 
 Installs hooks and configuration into the current repository for automatic multi-agent coordination.
 
-Creates:
-- `CLAUDE_COLLAB.md` — agent-facing instructions (if missing)
-- `.claude/hooks/session-start-init.sh` — auto-registers agents on session start
-- `.claude/hooks/pre-edit-claim.sh` — auto-claims files before Edit/Write
-- `.claude/hooks/session-end-cleanup.sh` — auto-cleans up on session end
-- `.claude/settings.json` — hooks configuration (if missing)
-- `.claude/agents/resources.json` — default shared resources (if missing)
-- `CLAUDE.md` — updated with collaboration section (created if missing)
+Creates or updates:
+- `CLAUDE_COLLAB.md`: agent-facing instructions (always this version's)
+- `.claude/settings.json`: the hooks, merged into what's there; the entries and scripts of version 0.1 are removed
+- `.claude/agents/resources.json`: default shared resources (if missing)
+- `.gitignore`: the registry and reservations, which only matter on this machine
+- `CLAUDE.md`: a collaboration section (if it doesn't mention CLAUDE_COLLAB)
 
-Hooks are always overwritten to ensure they're up to date. Other files are only created if they don't already exist.
+Running it again changes nothing that is up to date.
 
 **Output:** Status messages to stdout describing what was created/updated.
+
+### `hook <event>`
+
+Run by Claude Code, which gives the event as JSON on stdin. The agent is the first 8 characters of the event's `session_id`. Uses `CLAUDE_PROJECT_DIR` to find the repository.
+
+- `session-start`: registers the session and tells it its name and the other agents.
+- `pre-edit`: claims `file_path` (or `notebook_path`). If another agent has it, exits with code 2, which stops the edit and shows the reason to the agent. Files that git ignores, or that belong to another repository or a submodule, are skipped.
+- `post-bash`: if the command contained `git commit`, releases this agent's claims on files that are now clean.
+- `session-end`: does `cleanup` for this session only.
 
 ### `files claim <hash> <path> [<path>...] [--shared]`
 
@@ -121,7 +132,7 @@ Removes file claims.
 
 ### `files status`
 
-Cross-references `git status --porcelain` with the claim registry.
+Cross-references `git status` with the claim registry.
 
 **Output:**
 ```json
@@ -155,7 +166,7 @@ Commits this agent's claimed dirty files. This is the second core primitive.
    ```json
    {"ok": true, "staged": ["src/auth.ts", "src/config.ts"], "waiting_on": {"src/auth.ts": ["d4e5"]}}
    ```
-6. **If no waiting needed:** run `git add`, build the commit message, run `git commit`, clean up registry.
+6. **If no waiting needed:** run `git add`, build the commit message, run `git commit` for exactly these files (anything else that's staged stays staged), clean up registry. Files the co-claimers staged along with the shared ones go into the same commit, unless they still wait for someone else. So do this agent's own staged files that no longer wait for anyone.
    ```json
    {"ok": true, "commit": "3f2a1b", "committed": ["src/auth.ts", "src/config.ts"]}
    ```
@@ -164,6 +175,8 @@ For co-claimed commits, messages from all co-claimers are joined with `|`:
 ```
 [abc1] refactor validateToken + update config | [d4e5] add rate limiting
 ```
+
+If a message has several lines, they're joined with blank lines instead.
 
 Solo commits use the plain message without the agent prefix.
 
@@ -214,7 +227,7 @@ Resources must be defined in `resources.json`. Attempting to reserve an undefine
 - **Unreserved:** reserves it immediately.
 - **Already held by this agent:** refreshes the TTL.
 - **Already held by this agent, `--renew` set:** atomically releases then re-reserves within a single lock acquisition. This avoids the race condition where another agent grabs the resource between a separate `release` and `reserve`.
-- **Held by another agent, TTL expired:** takes it over with a warning to stderr.
+- **Held by another agent, TTL expired:** fails at once (`stale_reservation`, exit code 1) and names the holder, who may still be using it. If the holder is no longer registered, takes it over.
 - **Held by another agent, TTL valid:** waits (polling), retrying until freed or timeout.
 - **Timeout reached:** exit code 2.
 
@@ -233,7 +246,7 @@ Releases a resource held by this agent.
 
 ### `reservations`
 
-Lists all defined resources and their reservation status. Expired reservations are cleaned up and shown as available.
+Lists all defined resources and their reservation status. Expired ones are shown as `expired`, with their holder.
 
 **Output:**
 ```json

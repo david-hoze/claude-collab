@@ -2,12 +2,14 @@ module ClaudeCollab.Lock
   ( withMkdirLock
   , acquireLock
   , releaseLock
+  , retrying
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, bracket_, try)
+import Control.Exception (IOException, SomeException, bracket_, throwIO, try)
 import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
 import System.Directory (createDirectory, getModificationTime, removeDirectory)
+import System.IO.Error (isDoesNotExistError)
 
 -- | Acquire a mkdir-based lock. Spins every 20ms, force-breaks after staleSeconds.
 -- Hard wall-clock timeout at 3x staleSeconds to prevent infinite spin
@@ -63,3 +65,17 @@ releaseLock lockPath = do
 withMkdirLock :: FilePath -> Double -> IO a -> IO a
 withMkdirLock lockPath staleSeconds =
   bracket_ (acquireLock lockPath staleSeconds) (releaseLock lockPath)
+
+-- | Try a file operation again for up to a second. On Windows a file can't be
+-- replaced while another process reads it, nor read at the moment it's replaced.
+-- A missing file isn't retried.
+retrying :: IO a -> IO a
+retrying action = go (50 :: Int)
+  where
+    go n = do
+      result <- try action
+      case result of
+        Right a -> return a
+        Left (e :: IOException)
+          | n <= 0 || isDoesNotExistError e -> throwIO e
+          | otherwise -> threadDelay 20000 >> go (n - 1)

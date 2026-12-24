@@ -28,7 +28,7 @@ import ClaudeCollab.Types
 -- | Read the registry, returning empty map if file doesn't exist or is invalid.
 readRegistry :: IO Registry
 readRegistry = do
-  result <- try (BS.readFile registryPath) :: IO (Either SomeException BS.ByteString)
+  result <- try (retrying (BS.readFile registryPath)) :: IO (Either SomeException BS.ByteString)
   case result of
     Left _  -> return Map.empty
     Right bs ->
@@ -42,7 +42,7 @@ writeRegistry :: Registry -> IO ()
 writeRegistry reg = do
   let tmpPath = registryPath <.> "tmp"
   BL.writeFile tmpPath (encode reg)
-  renameFile tmpPath registryPath
+  retrying (renameFile tmpPath registryPath)
 
 -- | Read-modify-write the registry, one process at a time. The lock isn't
 -- reentrant: don't nest calls.
@@ -56,12 +56,12 @@ modifyRegistry f = do
     return result
 
 -- | Register an agent. One that's already registered keeps its claims (a session
--- that is resumed or compacted starts again under the same ID).
+-- that is resumed or compacted starts again under the same ID) and its name.
 registerAgent :: Text -> Maybe Text -> IO ()
 registerAgent hash mbName = do
   now <- getCurrentTime
   let fresh = AgentInfo now "active" Map.empty mbName
-      again old = old { agentName = maybe (agentName old) Just mbName }
+      again old = old { agentName = maybe mbName Just (agentName old) }
   modifyRegistry $ \reg -> return (Map.alter (Just . maybe fresh again) hash reg, ())
 
 -- | An agent's name, or its hash if it has none.
