@@ -42,6 +42,7 @@ All agents run in the same repository directory. When another agent commits or p
 
 - **Session start:** you're registered.
 - **Before Edit/Write:** the file is claimed for you. If another agent has it, the edit is stopped and you're told who.
+- **Before a shell command:** it gets a memory limit (a line `claude-collab box ...` in front of it), unless it's known to need little.
 - **After a plain `git commit`:** your claims on files that are now clean are released.
 - **After every command and edit, and with the user's messages:** you're shown what's new on the board.
 - **Session end:** your claims and reservations are released. Commit first.
@@ -82,6 +83,15 @@ When you're done with your part of a co-claimed file, just run `commit` as norma
 - When the last agent runs `commit`, the actual git commit happens with everyone's changes included.
 
 You don't need to wait. You don't need to coordinate the commit timing. Just `commit` when you're done and move on.
+
+## Memory
+
+On Linux your shell commands run with a memory limit, usually 800 MB (`.claude/agents/memory.json`).
+
+- **Turned down ("Not started, to keep the computer from running out of memory"):** there's no room now. Do something light and try again later, or use another machine. Don't run it in smaller disguises.
+- **Stopped at its limit** (`Killed`, exit code 137, and a note after the command): make it use less. If the computer has room, ask for more with a line in the command: `# memory: 1200M`. Ask only for what it needs.
+- **A small command waits for room:** say it needs little: `# memory: 100M`.
+- A command in the background keeps its limit until it ends. Its output says `Killed` if it was stopped.
 
 ## Shared resources
 

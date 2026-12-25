@@ -16,6 +16,7 @@ app/
 │   ├── Board.hs               # The message board, and reading git's logs for it
 │   ├── Git.hs                 # git status/add/commit wrappers
 │   ├── Paths.hs              # Repository root, paths relative to it
+│   ├── Memory.hs             # Memory limits: light commands, room, boxes
 │   ├── Hook.hs               # The Claude Code hooks
 │   ├── Commands.hs            # All command implementations
 │   └── Install.hs             # Install hooks, config, and resources into a repo

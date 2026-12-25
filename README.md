@@ -59,9 +59,23 @@ This installs Claude Code hooks and configuration into your repo. From here, ope
 
 **Resource reservations** provide exclusive access to shared resources (test suite, build system). An agent reserves a resource, does its work, and releases it. If busy, the tool polls until the resource is free or times out.
 
+**Memory limits** (Linux with systemd) keep the agents' commands from filling the computer's memory. Every shell command gets a limit, except those on a list of light ones. The hook only puts a line in front of the command (`claude-collab box ...`), which moves the command's shell into a systemd scope; the rest of it is unchanged, and Claude Code's permissions decide on it as always. All agents' commands together have a limit too. Settings are in `.claude/agents/memory.json`:
+
+| Setting | Meaning | Default |
+|---------|---------|---------|
+| `on` | `false` turns it off | `true` |
+| `limit_mb` | the most one command gets | 800 |
+| `start_mb` | what must be free for a command to start | 400 |
+| `total_mb` | the most all commands get together | `null`: 60% of the computer's memory |
+| `wait_seconds` | how long a command waits for room (at most 50) | 30 |
+| `light` | more commands that need no limit, such as `"jq"` or `"gh run"` | `[]` |
+
+A command that needs more says so in a line of its own: `# memory: 1200M`.
+
 **Hooks** automate the workflow. The `install` command sets up these Claude Code hooks, which run the program itself (`claude-collab hook ...`):
 - **SessionStart**: registers the session as an agent
 - **PreToolUse** (Edit/Write): claims the file, or stops the edit if another agent has it
+- **PreToolUse** (Bash, Monitor): gives the command a memory limit, or turns it down when there's no room
 - **PostToolUse** (Bash, Edit/Write; and PostToolUseFailure): after a plain `git commit`, releases the agent's committed files; shows the agent what's new on the board
 - **UserPromptSubmit**: shows what's new on the board
 - **SessionEnd**: unregisters that session

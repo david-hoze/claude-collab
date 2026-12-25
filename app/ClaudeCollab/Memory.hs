@@ -38,7 +38,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
-import Data.Time (diffUTCTime, getCurrentTime)
+import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import System.Directory (doesDirectoryExist, findExecutable, getModificationTime, listDirectory)
 import System.Environment (lookupEnv)
@@ -330,7 +330,7 @@ readBoxes (Place _ dir) = do
     box now n = do
       limit <- readText (dir </> n </> "memory.max")
       stat <- readText (dir </> n </> "memory.stat")
-      began <- try (getModificationTime (dir </> n)) :: IO (Either IOException _)
+      began <- try (getModificationTime (dir </> n)) :: IO (Either IOException UTCTime)
       pure $ case (limit >>= number, stat, began) of
         (Just l, Just st, Right t) -> Just (BoxUse (T.takeWhile (/= '-') (T.drop 13 (T.pack n))) (mb l)
           (mb (sum [ v | (k : w : _) <- map T.words (T.lines st), k `elem` ["anon", "shmem"], Just v <- [number w] ])) (realToFrac (diffUTCTime now t)))
