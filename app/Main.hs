@@ -16,6 +16,7 @@ import System.IO (hSetEncoding, stderr, stdout)
 import ClaudeCollab.Commands
 import ClaudeCollab.Hook
 import ClaudeCollab.Install (cmdInstall)
+import ClaudeCollab.Memory (cmdBox)
 import ClaudeCollab.Paths
 import ClaudeCollab.Registry (resolveAgent)
 import Paths_claude_collab (version)
@@ -34,6 +35,7 @@ data Command
   | Tee Text
   | PostCmd Text [Text]
   | BoardCmd Int Bool
+  | Box Text Int Int
   | Install
   | Hook HookEvent
   deriving (Show)
@@ -50,6 +52,7 @@ commandParser = hsubparser
   <> command "cleanup" (info cleanupParser (progDesc "Clean up an agent"))
   <> command "post" (info postParser (progDesc "Post a message for all agents on the board"))
   <> command "board" (info boardParser (progDesc "Show the latest on the message board"))
+  <> command "box" (info boxParser (progDesc "Give the shell that runs this a memory limit (the hook puts it before commands)"))
   <> command "tee" (info teeParser (progDesc "Tee stdin to stdout and log"))
   <> command "install" (info installParser (progDesc "Install hooks and config into current repo"))
   <> command "hook" (info hookParser (progDesc "Run by Claude Code's hooks (set up by install)"))
@@ -140,6 +143,12 @@ boardParser = BoardCmd
       <> help "How many posts (default 20; the last 200 are kept)" )
   <*> switch (long "json" <> help "As JSON")
 
+boxParser :: Parser Command
+boxParser = Box
+  <$> argument (T.pack <$> str) (metavar "NAME")
+  <*> argument auto (metavar "MB" <> help "The limit")
+  <*> argument auto (metavar "TOTAL" <> help "The limit of all boxes together, in MB")
+
 installParser :: Parser Command
 installParser = pure Install
 
@@ -147,6 +156,7 @@ hookParser :: Parser Command
 hookParser = Hook <$> hsubparser
   ( command "session-start" (info (pure SessionStart) (progDesc "Register the session"))
   <> command "pre-edit" (info (pure PreEdit) (progDesc "Claim the file about to be edited"))
+  <> command "pre-shell" (info (pure PreShell) (progDesc "Give the command about to run a memory limit"))
   <> command "prompt" (info (pure Prompt) (progDesc "Tell the session what's new on the board"))
   <> command "post-tool" (info (pure PostTool) (progDesc "The same, and release committed files after a git commit"))
   <> command "post-bash" (info (pure PostTool) (progDesc "The name of post-tool in version 0.2"))
@@ -180,6 +190,8 @@ main = do
 
 -- | Everything runs from the repository's root, where the coordination files are.
 run :: Command -> IO ()
+-- It runs before any command, in any folder
+run (Box box limit total) = cmdBox box limit total
 run cmd = do
   cwd <- getCurrentDirectory
   case cmd of
@@ -212,5 +224,6 @@ runCommand root cwd cmd = case cmd of
   Tee ref                     -> resolveAgent ref >>= cmdTee
   PostCmd ref message         -> resolveAgent ref >>= \h -> cmdPost h (T.unwords message)
   BoardCmd count asJson       -> cmdBoard count asJson
+  Box box limit total         -> cmdBox box limit total
   Install                     -> cmdInstall
   Hook event                  -> runHook root cwd event

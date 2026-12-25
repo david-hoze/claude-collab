@@ -16,6 +16,7 @@ import qualified Data.Vector as V
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.IO (hFlush, stdout)
 
+import ClaudeCollab.Memory (defaultMemorySettings, memoryPath)
 import ClaudeCollab.Types (agentsBaseDir, defaultResources, resourcesPath)
 
 -- | Set up the repository we're in. Running it again brings an older setup up
@@ -38,6 +39,13 @@ cmdInstall = do
       BL.writeFile resourcesPath (encodePretty defaultResources <> "\n")
       putStrLn $ "  [+] " ++ resourcesPath ++ " (edit to match your project)"
 
+  memoryExists <- doesFileExist memoryPath
+  if memoryExists
+    then putStrLn $ "  [=] " ++ memoryPath ++ " already exists, skipping"
+    else do
+      BL.writeFile memoryPath (encodePretty defaultMemorySettings <> "\n")
+      putStrLn $ "  [+] " ++ memoryPath ++ " (memory limits for the agents' commands)"
+
   ignoreFiles
   appendMissing "CLAUDE.md" "CLAUDE_COLLAB" collabSection
 
@@ -54,7 +62,7 @@ installSettings = do
   case current of
     Left err -> putStrLn $ "  [!] " ++ settingsPath ++ " isn't valid JSON, so no hooks were added: " ++ err
     Right settings -> do
-      let updated = addHooks settings
+      let updated = allowBox (addHooks settings)
       if updated == settings
         then putStrLn $ "  [=] " ++ settingsPath ++ " already has the hooks"
         else do
@@ -62,17 +70,33 @@ installSettings = do
           putStrLn $ "  [+] " ++ settingsPath ++ " (hooks)"
   where settingsPath = ".claude/settings.json"
 
+-- | The line the hook puts in front of commands shouldn't ask the user each time.
+-- It only sets a limit; the command itself still goes through the permissions.
+allowBox :: Object -> Object
+allowBox settings = KM.insert "permissions" (Object (KM.insert "allow" (Array allowed) permissions)) settings
+  where
+    permissions = case KM.lookup "permissions" settings of
+      Just (Object o) -> o
+      _               -> KM.empty
+    old = case KM.lookup "allow" permissions of
+      Just (Array a) -> a
+      _              -> V.empty
+    rule = String "Bash(claude-collab box:*)"
+    allowed = if rule `V.elem` old then old else V.snoc old rule
+
 addHooks :: Object -> Object
-addHooks settings = KM.insert "hooks" (Object (foldl add old hookEntries)) settings
+addHooks settings = KM.insert "hooks" (Object (foldl add (KM.map withoutOurs old) hookEntries)) settings
   where
     old = case KM.lookup "hooks" settings of
       Just (Object o) -> o
       _               -> KM.empty
     add hooks (event, matcher, name) =
       let theirs = case KM.lookup event hooks of
-            Just (Array entries) -> filter (not . isOurs) (toList entries)
+            Just (Array entries) -> toList entries
             _                    -> []
       in KM.insert event (Array (V.fromList (theirs ++ [entry matcher name]))) hooks
+    withoutOurs (Array entries) = Array (V.filter (not . isOurs) entries)
+    withoutOurs v               = v
     entry :: Text -> Text -> Value
     entry matcher name = object $
       [ "matcher" .= matcher | not (T.null matcher) ] ++
@@ -81,6 +105,7 @@ addHooks settings = KM.insert "hooks" (Object (foldl add old hookEntries)) setti
     hookEntries =
       [ ("SessionStart", "", "session-start")
       , ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit", "pre-edit")
+      , ("PreToolUse", "Bash|Monitor", "pre-shell")
       , ("PostToolUse", "Bash|Edit|Write|MultiEdit|NotebookEdit", "post-tool")
       , ("PostToolUseFailure", "Bash", "post-tool")
       , ("UserPromptSubmit", "", "prompt")

@@ -25,6 +25,7 @@ executable claude-collab
                   , ClaudeCollab.Git
                   , ClaudeCollab.Commands
                   , ClaudeCollab.Hook
+                  , ClaudeCollab.Memory
                   , ClaudeCollab.Install
                   , ClaudeCollab.Paths
                   , Paths_claude_collab
@@ -57,6 +58,7 @@ test-suite claude-collab-test
                   , ClaudeCollab.Board
                   , ClaudeCollab.Git
                   , ClaudeCollab.Lock
+                  , ClaudeCollab.Memory
                   , ClaudeCollab.Paths
                   , ClaudeCollab.Registry
   build-tool-depends: claude-collab:claude-collab

@@ -29,6 +29,7 @@ import ClaudeCollab.Git
 import ClaudeCollab.Paths
 import ClaudeCollab.Registry
 import ClaudeCollab.Lock
+import ClaudeCollab.Memory
 
 -- Simple test framework
 data TestResult = Pass | Fail String deriving (Show)
@@ -88,6 +89,7 @@ main = setLocaleEncoding utf8 >> setFileSystemEncoding utf8 >> withTestDir (\_ -
     [ section "Lock" lockTests
     , section "Registry" registryTests
     , section "Reservations" reservationTests
+    , section "Memory" memoryTests
     , section "Integration" integrationTests
     , section "End to end" endToEndTests
     ]
@@ -122,6 +124,41 @@ lockTests = do
           assert exists "lock should exist inside bracket"
     ]
   return (length results, length (filter id results))
+
+-- Memory: which commands need little, what they ask for, and whether there's room
+memoryTests :: IO (Int, Int)
+memoryTests = do
+  results <- sequence
+    [ runTest "commands known to need little go without a box" $ allAre True
+        [ "ls -la", "cd /tmp && pwd", "git status --short; git log -3 | cat", "git -C /x --no-pager diff"
+        , "cat a.txt | grep -c 'x; python3' > out 2>&1", "echo \"a && b\" 2>/dev/null", "A=1 B=2 echo hi"
+        , "for i in 1 2; do sleep 1; done", "# python3 in a comment\nls", "free -m &> \"my file\""
+        , "claude-collab board --last 5", "find . -name '*.hs'", "ls \\\n  -la", "if test -f x; then echo 'it''s'; fi", "" ]
+    , runTest "anything else gets one" $ allAre False
+        [ "python3 x.py", "ls; python3 x.py", "ls | sort", "echo $(python3 x.py)", "echo \"`big`\"", "echo \"$(big)\""
+        , "cat <<E\nx\nE", "(big)", "ls & big", "ls\nbig", "$TOOL ls", "\"py\"thon3 x", "git gc", "git clone x", "git pull"
+        , "find . -exec big {} +", "nice ls", "env ls", "X=1 big", "cat <(big)", "ls > >(big)", "ls > \"$(big)\"", "echo 'open"
+        , "while big; do echo; done", "/tmp/ls", "eval ls", "ls 2>&1 | big", "echo a>b;big", "echo \\\"; big \\\"", "ls >&2 && big" ]
+    , runTest "a project's own light commands" $
+        assert (isLight ["gh run", "jq"] "gh run list | jq ." && not (isLight ["gh run", "jq"] "gh api x")) "more commands"
+    , runTest "a command says how much it needs" $ do
+        let asked = map memoryAsked ["# memory: 1200M\npython3 x", "x\n  #memory: 2 gb", "x # memory: 5M", "# memory: lots", "x"]
+        assert (asked == [Just 1200, Just 2048, Nothing, Nothing, Nothing]) (show asked)
+    , runTest "room: the free memory, less what the running ones may still take" $ do
+        let s = defaultMemorySettings
+            m free total boxes = missing s free total boxes 400
+            got = [ m 1000 2000 [], m 300 2000 []
+                  , m 1000 2000 [BoxUse "a" 800 0 1], m 700 2000 [BoxUse "a" 800 0 1]     -- a new one: it gets its 400 first
+                  , m 700 2000 [BoxUse "a" 800 10 60], m 700 2000 [BoxUse "a" 800 350 60]  -- an old one: as much again
+                  , m 1300 2000 [BoxUse "a" 1200 0 1], m 3000 1000 [BoxUse "a" 800 700 60] ]
+        assert (got == [-600, 100, -200, 100, -290, 50, 300, 200]) (show got)
+    , runTest "the box's line comes off again" $ do
+        let line = boxLine "claudecollab-aaaaaaaa-5" 800 2000 <> "ls\npwd"
+        assert (splitBox line == (Just "claudecollab-aaaaaaaa-5", "ls\npwd") && splitBox "ls" == (Nothing, "ls")
+                && isLight [] line) (show (splitBox line))
+    ]
+  return (length results, length (filter id results))
+  where allAre want cs = let wrong = filter ((/= want) . isLight []) cs in assert (null wrong) (show wrong)
 
 -- Registry tests
 registryTests :: IO (Int, Int)
@@ -392,6 +429,18 @@ hook event session input = readProcessWithExitCode "claude-collab" ["hook", even
     [ ("session_id" :: T.Text, A.toJSON session)
     , ("tool_input", A.toJSON (Map.fromList input)) ]
 
+-- | With a computer of 3000 MB of memory, so many of them free, and no waiting.
+withMemory :: Int -> IO a -> IO a
+withMemory free action = do
+  createDirectoryIfMissing True "memory-test"
+  createDirectoryIfMissing True agentsBaseDir
+  writeFile "memory-test/meminfo" ("MemTotal: 3072000 kB\nMemAvailable: " ++ show (free * 1024) ++ " kB\n")
+  writeFile memoryPath "{\"wait_seconds\": 0}"
+  setEnv "CLAUDE_COLLAB_MEMORY_TEST" "memory-test"
+  result <- action
+  unsetEnv "CLAUDE_COLLAB_MEMORY_TEST"
+  return result
+
 -- | What a session is told after it ran a command.
 newsFor :: T.Text -> String -> IO String
 newsFor session command = (\(_, out, _) -> out) <$> hook "post-tool" session [("command", command)]
@@ -595,6 +644,37 @@ endToEndTests = do
                 && "stale_reservation" `isInfixOf` out && after == ExitSuccess)
           (show (listed, code, out, after))
 
+    , e2e "a command gets a memory limit, and nothing else in it changes" $ withMemory 2000 $ do
+        (code, out, _) <- hook "pre-shell" sessionA [("command", "cd x\npython3 y"), ("description", "d")]
+        (_, light, _) <- hook "pre-shell" sessionA [("command", "ls")]
+        (_, big, _) <- hook "pre-shell" sessionA [("command", "# memory: 1000M\nbig")]
+        removeFile memoryPath
+        (_, off, _) <- hook "pre-shell" sessionA [("command", "big")]
+        assert (code == ExitSuccess && all (`isInfixOf` out) ["updatedInput", "claude-collab box claudecollab-aaaaaaaa-", " 800 1800\\ncd x\\npython3 y\"", "\"description\":\"d\""]
+                && not ("permissionDecision" `isInfixOf` out) && null light && " 1000 1800\\n" `isInfixOf` big && null off)
+          (show (out, light, big, off))
+
+    , e2e "without room a command is turned down, and says who has the memory" $ withMemory 900 $ do
+        let box = "memory-test/boxes/claudecollab-bbbbbbbb-1.scope"
+        createDirectoryIfMissing True box
+        writeFile (box </> "memory.max") "838860800\n"
+        writeFile (box </> "memory.stat") "anon 524288000\nfile 999999999\nshmem 0\n"
+        (code, out, _) <- hook "pre-shell" sessionA [("command", "big")]
+        (_, more, _) <- hook "pre-shell" sessionA [("command", "# memory: 5G\nbig")]
+        (_, light, _) <- hook "pre-shell" sessionA [("command", "ls")]
+        removeDirectoryRecursive "memory-test/boxes"
+        (_, after, _) <- hook "pre-shell" sessionA [("command", "big")]
+        assert (code == ExitSuccess && all (`isInfixOf` out) ["\"deny\"", "B with 500 MB (up to 800 MB)", "Free now: 900 MB"]
+                && "asks for 5120 MB" `isInfixOf` more && null light && "updatedInput" `isInfixOf` after)
+          (show (out, more, light, after))
+
+    , e2e "the board knows a boxed git command too" $ do
+        appendFile "a.txt" "x\n"
+        _ <- git' ["commit", "-qam", "boxed one"]
+        _ <- newsFor sessionA "claude-collab box claudecollab-aaaaaaaa-1 800 1800\ngit commit -qam 'boxed one'"
+        b <- newsFor sessionB "ls"
+        assert ("] A committed " `isInfixOf` b && "boxed one" `isInfixOf` b) (show b)
+
     , e2e "install keeps existing settings, and a second run changes nothing" $ do
         createDirectoryIfMissing True ".claude/hooks"
         writeFile ".claude/hooks/pre-edit-claim.sh" "old"
@@ -609,7 +689,7 @@ endToEndTests = do
         settings <- readFile ".claude/settings.json"
         oldScript <- doesFileExist ".claude/hooks/pre-edit-claim.sh"
         assert (code == ExitSuccess && first == second && not oldScript
-                && all (`isInfixOf` settings) ["\"model\"", "\"mine\"", "hook pre-edit", "hook session-end"]
+                && all (`isInfixOf` settings) ["\"model\"", "\"mine\"", "hook pre-edit", "hook pre-shell", "Bash(claude-collab box:*)", "hook session-end"]
                 && not ("pre-edit-claim.sh" `isInfixOf` settings))
           (show (code, out, settings))
 
