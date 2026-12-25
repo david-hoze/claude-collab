@@ -654,7 +654,7 @@ endToEndTests = do
                 && not ("permissionDecision" `isInfixOf` out) && null light && " 1000 1800\\n" `isInfixOf` big && null off)
           (show (out, light, big, off))
 
-    , e2e "without room a command is turned down, and says who has the memory" $ withMemory 900 $ do
+    , e2e "without room a command is turned down, and says who has the memory" $ withMemory 600 $ do
         let box = "memory-test/boxes/claudecollab-bbbbbbbb-1.scope"
         createDirectoryIfMissing True box
         writeFile (box </> "memory.max") "838860800\n"
@@ -664,7 +664,7 @@ endToEndTests = do
         (_, light, _) <- hook "pre-shell" sessionA [("command", "ls")]
         removeDirectoryRecursive "memory-test/boxes"
         (_, after, _) <- hook "pre-shell" sessionA [("command", "big")]
-        assert (code == ExitSuccess && all (`isInfixOf` out) ["\"deny\"", "B with 500 MB (up to 800 MB)", "Free now: 900 MB"]
+        assert (code == ExitSuccess && all (`isInfixOf` out) ["\"deny\"", "B with 500 MB (up to 800 MB)", "Free now: 600 MB"]
                 && "asks for 5120 MB" `isInfixOf` more && null light && "updatedInput" `isInfixOf` after)
           (show (out, more, light, after))
 
