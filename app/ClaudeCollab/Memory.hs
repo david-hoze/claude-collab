@@ -9,8 +9,8 @@
 module ClaudeCollab.Memory
   ( MemorySettings(..)
   , defaultMemorySettings
-  , memoryPath
   , readMemorySettings
+  , cmdConfig
   , isLight
   , memoryAsked
   , BoxUse(..)
@@ -28,6 +28,8 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, SomeException, evaluate, try)
 import Control.Monad (unless, when)
 import Data.Aeson
+import Data.Aeson.Encode.Pretty (encodePretty)
+import qualified Data.ByteString.Lazy.Char8 as BL8
 import qualified Data.ByteString as BS
 import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.List (find, isPrefixOf, isSuffixOf)
@@ -42,15 +44,16 @@ import Data.Time (UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import System.Directory (doesDirectoryExist, findExecutable, getModificationTime, listDirectory)
 import System.Environment (lookupEnv)
-import System.Exit (ExitCode(..))
+import System.Exit (ExitCode(..), exitWith)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
 import System.Process (readProcessWithExitCode)
 import Text.Read (readMaybe)
 
-import ClaudeCollab.Types (agentsBaseDir)
+import ClaudeCollab.Config
 
--- | In MB. The file (@.claude/agents/memory.json@) may leave any of them out.
+-- | In MB. An option of the user's own (@memory_limit@ in ClaudeCollab.Config),
+-- which may leave any of them out.
 data MemorySettings = MemorySettings
   { memOn    :: Bool
   , memLimit :: Int        -- ^ the most one command gets, unless it asks for more
@@ -76,22 +79,35 @@ instance FromJSON MemorySettings where
     where d = defaultMemorySettings
 
 defaultMemorySettings :: MemorySettings
-defaultMemorySettings = MemorySettings True 800 400 Nothing 30 []
+defaultMemorySettings = MemorySettings False 800 400 Nothing 30 []
 
-memoryPath :: FilePath
-memoryPath = agentsBaseDir ++ "/memory.json"
-
--- | No file: off, since the project's install is from before this.
+-- | Off, unless the user turned it on. Also when their file can't be read.
 readMemorySettings :: IO MemorySettings
 readMemorySettings = do
-  content <- try (BS.readFile memoryPath) :: IO (Either IOException BS.ByteString)
-  case content of
-    Left _  -> pure defaultMemorySettings { memOn = False }
-    Right b -> case eitherDecodeStrict' b of
-      Right s  -> pure s
-      Left err -> do
-        hPutStrLn stderr ("claude-collab: " ++ memoryPath ++ " can't be read, so the usual limits are used: " ++ err)
-        pure defaultMemorySettings
+  option <- readOption "memory_limit"
+  case option of
+    Right settings -> pure (fromMaybe defaultMemorySettings settings)
+    Left err       -> do
+      hPutStrLn stderr ("claude-collab: there are no memory limits now: " ++ err)
+      pure defaultMemorySettings
+
+-- | Show the user's options, or turn the memory limit on or off. The other
+-- settings stay as they are.
+cmdConfig :: Maybe Bool -> IO ()
+cmdConfig change = do
+  option <- readOption "memory_limit"
+  result <- case (option, change) of
+    (Left err, _)              -> pure (Left err)
+    (Right old, Nothing)       -> pure (Right (fromMaybe defaultMemorySettings old))
+    (Right old, Just on)       -> do
+      let new = (fromMaybe defaultMemorySettings old) { memOn = on }
+      fmap (const new) <$> writeOption "memory_limit" new
+  path <- configPath
+  case result of
+    Right s  -> BL8.putStrLn $ encodePretty $ object ["file" .= path, "memory_limit" .= s]
+    Left err -> do
+      BL8.putStrLn $ encode $ object ["ok" .= False, "error" .= err]
+      exitWith (ExitFailure 1)
 
 -- ---------------------------------------------------------------------------
 -- Which commands need little

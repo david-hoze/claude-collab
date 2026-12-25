@@ -435,10 +435,12 @@ withMemory free action = do
   createDirectoryIfMissing True "memory-test"
   createDirectoryIfMissing True agentsBaseDir
   writeFile "memory-test/meminfo" ("MemTotal: 3072000 kB\nMemAvailable: " ++ show (free * 1024) ++ " kB\n")
-  writeFile memoryPath "{\"wait_seconds\": 0}"
+  writeFile "memory-test/config.json" "{\"memory_limit\": {\"on\": true, \"wait_seconds\": 0}}"
+  setEnv "CLAUDE_COLLAB_CONFIG" "memory-test/config.json"
   setEnv "CLAUDE_COLLAB_MEMORY_TEST" "memory-test"
   result <- action
   unsetEnv "CLAUDE_COLLAB_MEMORY_TEST"
+  unsetEnv "CLAUDE_COLLAB_CONFIG"
   return result
 
 -- | What a session is told after it ran a command.
@@ -648,7 +650,7 @@ endToEndTests = do
         (code, out, _) <- hook "pre-shell" sessionA [("command", "cd x\npython3 y"), ("description", "d")]
         (_, light, _) <- hook "pre-shell" sessionA [("command", "ls")]
         (_, big, _) <- hook "pre-shell" sessionA [("command", "# memory: 1000M\nbig")]
-        removeFile memoryPath
+        _ <- collab ["config", "memory-limit", "off"]
         (_, off, _) <- hook "pre-shell" sessionA [("command", "big")]
         assert (code == ExitSuccess && all (`isInfixOf` out) ["updatedInput", "claude-collab box claudecollab-aaaaaaaa-", " 800 1800\\ncd x\\npython3 y\"", "\"description\":\"d\""]
                 && not ("permissionDecision" `isInfixOf` out) && null light && " 1000 1800\\n" `isInfixOf` big && null off)
@@ -667,6 +669,27 @@ endToEndTests = do
         assert (code == ExitSuccess && all (`isInfixOf` out) ["\"deny\"", "B with 500 MB (up to 800 MB)", "Free now: 600 MB"]
                 && "asks for 5120 MB" `isInfixOf` more && null light && "updatedInput" `isInfixOf` after)
           (show (out, more, light, after))
+
+    , e2e "the memory limit is off until the user turns it on, and keeps their settings" $ withMemory 2000 $ do
+        let file = "memory-test/config.json"
+            limited = (\(_, out, _) -> "updatedInput" `isInfixOf` out) <$> hook "pre-shell" sessionA [("command", "big")]
+            switch s = collab ["config", "memory-limit", s]
+        removeFile file
+        _ <- collab ["install"]
+        new <- (,) <$> limited <*> doesFileExist file
+        _ <- switch "on"
+        on <- limited
+        writeFile file "{\"mine\": 1, \"memory_limit\": {\"on\": true, \"light\": [\"jq\"], \"limit_mb\": 500}}"
+        _ <- switch "off"
+        off <- (,) <$> limited <*> readMemorySettings
+        other <- ("\"mine\"" `isInfixOf`) . T.unpack . decodeUtf8 <$> BS.readFile file
+        writeFile file "{broken"
+        (code, _, _) <- switch "on"
+        broken <- (,) <$> limited <*> (BS.readFile file)
+        let s = snd off
+        assert (new == (False, False) && on && not (fst off) && not (memOn s) && memLight s == ["jq"] && memLimit s == 500
+                && other && code == ExitFailure 1 && broken == (False, "{broken"))
+          (show (new, on, off, other, code, broken))
 
     , e2e "the board knows a boxed git command too" $ do
         appendFile "a.txt" "x\n"

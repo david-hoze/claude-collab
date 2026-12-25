@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Memory limits for shell commands** (Linux with systemd; elsewhere nothing changes). Every shell command an agent runs gets a memory limit of its own, except those known to need little (`ls`, `cd`, `git status`…), so one that grows too big is stopped alone instead of the system closing terminals with the agents in them. A command waits until there's room, and is turned down when there isn't. Settings: `.claude/agents/memory.json`, made by `claude-collab install`; without that file it's off.
+- **Memory limits for shell commands**, for who wants them (Linux with systemd): `claude-collab config memory-limit on`. They're off until you turn them on, and it's your own choice for your computer, not the project's. With them, every shell command an agent runs gets a memory limit of its own, except those known to need little (`ls`, `cd`, `git status`…), so one that grows too big is stopped alone instead of the system closing terminals with the agents in them. A command waits until there's room, and is turned down when there isn't. Run `claude-collab install` again in each project for the hook.
+- `claude-collab config` shows your own options and their file (`~/.config/claude-collab/config.json`).
 - The README and the agents' guide (`CLAUDE_COLLAB.md`) say what Claude Collab is for: agents work together in one folder on one branch, instead of on branches of their own. Run `claude-collab install` again in each project to update the guide.
 
 ## 0.3.0.0 — 2026-12-24

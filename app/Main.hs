@@ -16,7 +16,7 @@ import System.IO (hSetEncoding, stderr, stdout)
 import ClaudeCollab.Commands
 import ClaudeCollab.Hook
 import ClaudeCollab.Install (cmdInstall)
-import ClaudeCollab.Memory (cmdBox)
+import ClaudeCollab.Memory (cmdBox, cmdConfig)
 import ClaudeCollab.Paths
 import ClaudeCollab.Registry (resolveAgent)
 import Paths_claude_collab (version)
@@ -36,6 +36,7 @@ data Command
   | PostCmd Text [Text]
   | BoardCmd Int Bool
   | Box Text Int Int
+  | Config (Maybe Bool)
   | Install
   | Hook HookEvent
   deriving (Show)
@@ -52,6 +53,7 @@ commandParser = hsubparser
   <> command "cleanup" (info cleanupParser (progDesc "Clean up an agent"))
   <> command "post" (info postParser (progDesc "Post a message for all agents on the board"))
   <> command "board" (info boardParser (progDesc "Show the latest on the message board"))
+  <> command "config" (info configParser (progDesc "Show your options on this computer, or change one"))
   <> command "box" (info boxParser (progDesc "Give the shell that runs this a memory limit (the hook puts it before commands)"))
   <> command "tee" (info teeParser (progDesc "Tee stdin to stdout and log"))
   <> command "install" (info installParser (progDesc "Install hooks and config into current repo"))
@@ -143,6 +145,14 @@ boardParser = BoardCmd
       <> help "How many posts (default 20; the last 200 are kept)" )
   <*> switch (long "json" <> help "As JSON")
 
+configParser :: Parser Command
+configParser = Config <$> optional (hsubparser
+  ( command "memory-limit" (info (argument onOff (metavar "on|off")) (progDesc "A memory limit for the agents' shell commands, in all projects (Linux with systemd)")) ))
+  where onOff = eitherReader $ \s -> case s of
+          "on"  -> Right True
+          "off" -> Right False
+          _     -> Left "on or off"
+
 boxParser :: Parser Command
 boxParser = Box
   <$> argument (T.pack <$> str) (metavar "NAME")
@@ -192,6 +202,8 @@ main = do
 run :: Command -> IO ()
 -- It runs before any command, in any folder
 run (Box box limit total) = cmdBox box limit total
+-- The user's own options, in no project
+run (Config change) = cmdConfig change
 run cmd = do
   cwd <- getCurrentDirectory
   case cmd of
@@ -225,5 +237,6 @@ runCommand root cwd cmd = case cmd of
   PostCmd ref message         -> resolveAgent ref >>= \h -> cmdPost h (T.unwords message)
   BoardCmd count asJson       -> cmdBoard count asJson
   Box box limit total         -> cmdBox box limit total
+  Config change               -> cmdConfig change
   Install                     -> cmdInstall
   Hook event                  -> runHook root cwd event

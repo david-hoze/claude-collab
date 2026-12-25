@@ -25,6 +25,7 @@ executable claude-collab
                   , ClaudeCollab.Git
                   , ClaudeCollab.Commands
                   , ClaudeCollab.Hook
+                  , ClaudeCollab.Config
                   , ClaudeCollab.Memory
                   , ClaudeCollab.Install
                   , ClaudeCollab.Paths
@@ -58,12 +59,14 @@ test-suite claude-collab-test
                   , ClaudeCollab.Board
                   , ClaudeCollab.Git
                   , ClaudeCollab.Lock
+                  , ClaudeCollab.Config
                   , ClaudeCollab.Memory
                   , ClaudeCollab.Paths
                   , ClaudeCollab.Registry
   build-tool-depends: claude-collab:claude-collab
   build-depends:    base >= 4.17 && < 5
                   , aeson
+                  , aeson-pretty
                   , bytestring
                   , containers
                   , directory

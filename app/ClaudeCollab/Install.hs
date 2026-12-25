@@ -16,7 +16,6 @@ import qualified Data.Vector as V
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.IO (hFlush, stdout)
 
-import ClaudeCollab.Memory (defaultMemorySettings, memoryPath)
 import ClaudeCollab.Types (agentsBaseDir, defaultResources, resourcesPath)
 
 -- | Set up the repository we're in. Running it again brings an older setup up
@@ -38,13 +37,6 @@ cmdInstall = do
     else do
       BL.writeFile resourcesPath (encodePretty defaultResources <> "\n")
       putStrLn $ "  [+] " ++ resourcesPath ++ " (edit to match your project)"
-
-  memoryExists <- doesFileExist memoryPath
-  if memoryExists
-    then putStrLn $ "  [=] " ++ memoryPath ++ " already exists, skipping"
-    else do
-      BL.writeFile memoryPath (encodePretty defaultMemorySettings <> "\n")
-      putStrLn $ "  [+] " ++ memoryPath ++ " (memory limits for the agents' commands)"
 
   ignoreFiles
   appendMissing "CLAUDE.md" "CLAUDE_COLLAB" collabSection

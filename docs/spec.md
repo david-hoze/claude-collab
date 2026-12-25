@@ -24,7 +24,6 @@ No rigid locks on files, no mutexes — the only hard serialization is the physi
 ├── resources.json           # Defined resources (test, build, install, ...)
 ├── reservations.json        # Active resource reservations
 ├── board.json               # The message board
-├── memory.json              # Memory limits for shell commands (settings)
 ├── <agent-hash>/
 │   └── output.log           # Optional tee'd output
 └── ...
@@ -88,7 +87,7 @@ Creates or updates:
 - `CLAUDE_COLLAB.md`: agent-facing instructions (always this version's)
 - `.claude/settings.json`: the hooks, merged into what's there; the entries and scripts of version 0.1 are removed
 - `.claude/agents/resources.json`: default shared resources (if missing)
-- `.claude/agents/memory.json`: the memory limits (if missing), and `Bash(claude-collab box:*)` among the allowed commands in `.claude/settings.json`
+- `.claude/settings.json` also allows `Bash(claude-collab box:*)`, which only sets a limit (used when the user turned memory limits on)
 - `.gitignore`: the registry and reservations, which only matter on this machine
 - `CLAUDE.md`: a collaboration section (if it doesn't mention CLAUDE_COLLAB)
 
@@ -103,7 +102,7 @@ Run by Claude Code, which gives the event as JSON on stdin. The agent is the fir
 - `session-start`: registers the session and tells it its name, the other agents and the news on the board (a new agent gets the last 10 posts).
 - `prompt` (UserPromptSubmit): tells the session what's new on the board.
 - `pre-edit`: claims `file_path` (or `notebook_path`). If another agent has it, exits with code 2, which stops the edit and shows the reason to the agent. Files that git ignores, or that belong to another repository or a submodule, are skipped.
-- `pre-shell` (PreToolUse of Bash and Monitor): puts `claude-collab box NAME MB TOTAL` and a new line in front of the command (`updatedInput`, without a permission decision). Commands made only of light ones are left alone; a substitution, a subshell or a here-document never counts as light. A command may start when `start_mb` (or what it asks for with `# memory: N`) fits in the free memory, less what the running boxes may still take: a box younger than 30 seconds up to its `start_mb`, an older one as much again as it uses. Otherwise the hook looks again every second for `wait_seconds`, then denies the command with the reason.
+- `pre-shell` (PreToolUse of Bash and Monitor): does nothing unless the user turned memory limits on. Then it puts `claude-collab box NAME MB TOTAL` and a new line in front of the command (`updatedInput`, without a permission decision). Commands made only of light ones are left alone; a substitution, a subshell or a here-document never counts as light. A command may start when `start_mb` (or what it asks for with `# memory: N`) fits in the free memory, less what the running boxes may still take: a box younger than 30 seconds up to its `start_mb`, an older one as much again as it uses. Otherwise the hook looks again every second for `wait_seconds`, then denies the command with the reason.
 - `post-tool` (PostToolUse and PostToolUseFailure; `post-bash` in 0.2): if the command contained `git commit`, releases this agent's claims on files that are now clean. Then tells the session what's new on the board. In a subagent (`agent_id` in the event) nothing is told, so the news stays for the session itself.
 - `session-end`: does `cleanup` for this session only.
 
@@ -300,6 +299,10 @@ Removes an agent completely:
 4. Removes the agent's directory.
 
 **Output:** `{"ok": true, "hash": "<hash>"}`
+
+### `config [memory-limit on|off]`
+
+Shows the user's own options and the file they're in, or turns the memory limit on or off, keeping the other settings. The file is `~/.config/claude-collab/config.json` (on Windows in `%APPDATA%`; `CLAUDE_COLLAB_CONFIG` names another). It's the user's, for all projects on the computer, and never in git. A file that can't be read is left alone, and there are no limits.
 
 ### `box <NAME> <MB> <TOTAL>`
 
